@@ -874,9 +874,22 @@ BOOL RadReadConsole(
                             break;
 
                         const HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-                        const wchar_t* pClip = hData ? (const wchar_t*) GlobalLock(hData) : nullptr;
-                        if (pClip)
+                        wchar_t* pClipEdit = hData ? (wchar_t*) GlobalLock(hData) : nullptr;
+                        if (pClipEdit)
                         {
+                            const wchar_t* pClip = pClipEdit;
+                            while (*pClipEdit != L'\0')
+                            {
+                                // TODO Maybe hold on to extra lines for next call to RadReadConsole
+                                switch (*pClipEdit)
+                                {
+                                case L'\r':
+                                case L'\n':
+                                    *pClipEdit = L'_';
+                                    break;
+                                }
+                                ++pClipEdit;
+                            }
                             // TODO if (mode_input & ENABLE_INSERT_MODE)
                             undo.push_back({ Undo::INSERT, offset, pClip });
                             ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, pClip);
