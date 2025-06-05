@@ -877,6 +877,7 @@ BOOL RadReadConsole(
                         wchar_t* pClipEdit = hData ? (wchar_t*) GlobalLock(hData) : nullptr;
                         if (pClipEdit)
                         {
+                            wchar_t* pClipLastNewLine = nullptr;
                             const wchar_t* pClip = pClipEdit;
                             while (*pClipEdit != L'\0')
                             {
@@ -885,11 +886,20 @@ BOOL RadReadConsole(
                                 {
                                 case L'\r':
                                 case L'\n':
+                                    if (pClipLastNewLine == nullptr)
+                                        pClipLastNewLine = pClipEdit;
                                     *pClipEdit = L'_';
+                                    break;
+
+                                default:
+                                    pClipLastNewLine = nullptr;
                                     break;
                                 }
                                 ++pClipEdit;
                             }
+                            if (pClipLastNewLine != nullptr)
+                                *pClipLastNewLine = L'\0';
+
                             // TODO if (mode_input & ENABLE_INSERT_MODE)
                             undo.push_back({ Undo::INSERT, offset, pClip });
                             ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, pClip);
