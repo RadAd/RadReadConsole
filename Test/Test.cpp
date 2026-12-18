@@ -75,7 +75,8 @@ int _tmain(const int argc, const TCHAR* const argv[])
         {
             if (pReadConsole == RadReadConsole)
             {
-                pReadConsole = ReadConsole;
+                pReadConsole = [](HANDLE hConsoleInput, LPVOID lpBuffer, DWORD nNumberOfCharsToRead, LPDWORD lpNumberOfCharsRead, PCONSOLE_READCONSOLE_CONTROL pInputControl) -> BOOL
+                    { return ReadConsole(hConsoleInput, lpBuffer, nNumberOfCharsToRead, lpNumberOfCharsRead, pInputControl); };
                 prompt = TEXT("W> ");
             }
             else
