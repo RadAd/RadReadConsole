@@ -41,8 +41,12 @@ History
 Each line entered is added to the history, unless it is the same as the last one.
 The history is RadReadConsole's own, not the console's, and is kept for the life of the process.
 
-F7 runs the program in the `RAD_HISTORY_PIPE` environment variable, writes the history to its input (oldest first,
-one line each) and puts the line it writes out in place of the current line. Any program that picks a line
+F7 shows the history in a list, in a box above or below the line, as the console's own editor does:
+oldest at the top, starting on the newest. Up, Down, Page Up, Page Down, Home and End move,
+Enter puts the line picked in place of the current line (Up and Down then carry on from it), and Esc or F7 closes the list.
+
+If the `RAD_HISTORY_PIPE` environment variable is set, F7 runs that program instead. The history goes to the program's input (oldest first,
+one line each), and the line the program writes out replaces the current line. Any program that picks a line
 from its input will do, such as [fzf](https://github.com/junegunn/fzf):
 
 ```
