@@ -32,6 +32,13 @@ BOOL RadReadConsole(
 
 BOOL WriteHistory(_In_ HANDLE hOutput);
 
+// Colours the line being edited: fills attributes[0..length) for line[0..length).
+// attributes starts filled with defaultAttribute, the console's attribute when the edit began.
+typedef void (*RadHighlightFunc)(_In_reads_(length) LPCWSTR line, _In_ DWORD length, _Inout_updates_(length) WORD* attributes, _In_ WORD defaultAttribute);
+
+// Set the function RadReadConsole calls after each change to the line, or nullptr for none
+void RadSetHighlight(_In_opt_ RadHighlightFunc highlight);
+
 #ifdef __cplusplus
 }
 #endif

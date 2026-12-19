@@ -394,6 +394,60 @@ inline void ScreenInsert(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOf
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
+RadHighlightFunc g_highlight = nullptr;
+
+// Recolours the line on screen after it changes, by setting the attributes of the cells
+// it occupies (the text itself isn't rewritten)
+class Highlighter
+{
+public:
+    Highlighter(HANDLE hOutput)
+        : m_hOutput(hOutput)
+    {
+        CONSOLE_SCREEN_BUFFER_INFO bi = {};
+        GetConsoleScreenBufferInfo(hOutput, &bi);
+        m_defaultAttribute = bi.wAttributes;
+    }
+
+    // offset is where the cursor is in the line, to find where the line starts on screen
+    void Update(LPCTSTR lpCharBuffer, const DWORD length, const DWORD offset, const bool force = false)
+    {
+        if (g_highlight == nullptr)
+            return;
+        if (!force && m_last.size() == length && m_last.compare(0, length, lpCharBuffer, length) == 0)
+            return;
+        m_last.assign(lpCharBuffer, length);
+
+        std::vector<WORD> attributes(length, m_defaultAttribute);
+        g_highlight(lpCharBuffer, length, attributes.data(), m_defaultAttribute);
+
+        // One attribute per cell: a control character is shown as two cells (^A)
+        std::vector<WORD> cells;
+        cells.reserve(length);
+        for (DWORD i = 0; i < length; ++i)
+        {
+            cells.push_back(attributes[i]);
+            if (IsDoubleWidth(lpCharBuffer[i]))
+                cells.push_back(attributes[i]);
+        }
+
+        const COORD start = Move(m_hOutput, GetConsoleCursorPosition(m_hOutput), -SHORT(GetPrintWidth(lpCharBuffer, 0, offset)));
+        DWORD written = 0;
+        if (!cells.empty())
+            WriteConsoleOutputAttribute(m_hOutput, cells.data(), DWORD(cells.size()), start, &written);
+        // Cells the line no longer covers (it got shorter) go back to the default
+        if (m_lastWidth > cells.size())
+            FillConsoleOutputAttribute(m_hOutput, m_defaultAttribute, m_lastWidth - DWORD(cells.size()), Move(m_hOutput, start, SHORT(cells.size())), &written);
+        m_lastWidth = DWORD(cells.size());
+    }
+
+private:
+    HANDLE m_hOutput;
+    WORD m_defaultAttribute = 0;
+    std::tstring m_last;
+    DWORD m_lastWidth = 0;
+};
+
 }
 
 extern "C" {
@@ -617,6 +671,10 @@ BOOL RadReadConsole(
         _ASSERT(pInputControl->dwControlKeyState == 0);
         // TODO pInputControl->dwControlKeyState
     }
+
+    // The line can start with text (ie after completion), colour it before any key
+    Highlighter highlighter(hOutput);
+    highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset, true);
 
     //lpCharBuffer[*lpNumberOfCharsRead] = TEXT('\0');
     LPCTSTR wordbreak = TEXT("/\\=[]{}()");
@@ -972,9 +1030,17 @@ BOOL RadReadConsole(
             break;
         }
         }
+
+        // After every edit (only redrawn when the text changed)
+        highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset);
     }
 
     return TRUE;
+}
+
+void RadSetHighlight(_In_opt_ RadHighlightFunc highlight)
+{
+    g_highlight = highlight;
 }
 
 BOOL WriteHistory(_In_ HANDLE hOutput)
