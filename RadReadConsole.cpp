@@ -8,6 +8,7 @@
 #include <deque>
 #include <vector>
 #include <memory>
+#include <algorithm>
 
 #include "RadReadConsole.h"
 
@@ -131,15 +132,37 @@ namespace
         return WriteFile(hFile, szAnsiCharStr, bytes, &dwWritten, NULL);
     }
 
-    BOOL ReadFileANSI(HANDLE hFile, _Out_writes_to_opt_(cchWideChar, return) LPWCH lpWideCharStr, int cchWideChar, LPDWORD pchars)
+    // Reads everything until the writer closes the pipe, and converts it to lpWideCharStr, null terminated.
+    // Text that doesn't fit in cchWideChar - 1 characters is cut off.
+    BOOL ReadFileANSI(HANDLE hFile, _Out_writes_z_(cchWideChar) LPWCH lpWideCharStr, int cchWideChar, LPDWORD pchars)
     {
-        CHAR szAnsiCharStr[1024];
-        DWORD dwRead;
-        if (!ReadFile(hFile, szAnsiCharStr, ARRAYSIZE(szAnsiCharStr), &dwRead, NULL))
+        if (pchars)
+            *pchars = 0;
+        if (lpWideCharStr == nullptr || cchWideChar <= 0)
             return FALSE;
-        int chars = MultiByteToWideChar(CP_ACP, 0, szAnsiCharStr, dwRead, lpWideCharStr, cchWideChar);
-        if (lpWideCharStr)
-            lpWideCharStr[chars] = L'\0';
+        lpWideCharStr[0] = L'\0';
+
+        std::string ansi;
+        for (;;)
+        {
+            CHAR szAnsiCharStr[1024];
+            DWORD dwRead = 0;
+            if (!ReadFile(hFile, szAnsiCharStr, ARRAYSIZE(szAnsiCharStr), &dwRead, NULL) || dwRead == 0)
+                break;  // ERROR_BROKEN_PIPE: the writer is done
+            ansi.append(szAnsiCharStr, dwRead);
+        }
+        if (ansi.empty())
+            return TRUE;
+
+        const int required = MultiByteToWideChar(CP_ACP, 0, ansi.data(), (int) ansi.size(), nullptr, 0);
+        if (required <= 0)
+            return FALSE;
+        std::vector<WCHAR> wide(required);
+        MultiByteToWideChar(CP_ACP, 0, ansi.data(), (int) ansi.size(), wide.data(), required);
+
+        const int chars = (std::min)(required, cchWideChar - 1);
+        wmemcpy_s(lpWideCharStr, cchWideChar, wide.data(), chars);
+        lpWideCharStr[chars] = L'\0';
         if (pchars)
             *pchars = chars;
         return TRUE;
@@ -877,10 +900,13 @@ BOOL RadReadConsole(
                         TCHAR buffer[1024];
                         DWORD chars = 0;
 
-                        if (!ReadFileANSI(hOutputReadPipe.get(), buffer, ARRAYSIZE(buffer) - 1, &chars))
+                        if (!ReadFileANSI(hOutputReadPipe.get(), buffer, ARRAYSIZE(buffer), &chars))
                             break;
-                        buffer[--chars] = TEXT('\0');
                         hOutputReadPipe.reset();
+                        // Drop the trailing newline: there may be none (nothing picked, or too long to convert)
+                        while (chars > 0 && (buffer[chars - 1] == TEXT('\n') || buffer[chars - 1] == TEXT('\r')))
+                            --chars;
+                        buffer[chars] = TEXT('\0');
 
                         if (chars > 0)
                         {
