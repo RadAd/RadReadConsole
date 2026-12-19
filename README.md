@@ -27,12 +27,13 @@ Keys
 | Insert | switch between insert and overwrite |
 | Ctrl+V | paste: each line but the last runs as a command, as if typed and Enter pressed, and the last is left to edit |
 | Ctrl+C | drop the line (shown as `^C`) and any pasted lines still to come |
-| Ctrl+Z | undo |
+| Ctrl+Z, Ctrl+Y | undo, redo |
 | F7 | [pick from the history](#history) |
+| F9 | recall a command by its number: 0 is the oldest, as the F7 list numbers them |
 | Alt+F7 | clear the history |
 | Enter | end the line |
 
-F1 to F6, F8 and Alt+F7 work as they do in the console's own editor. F9 (a command by its number) isn't supported.
+F1 to F6, F8, F9 and Alt+F7 work as they do in the console's own editor.
 
 The line stops growing when it fills the buffer (less the two characters for the `\r\n` added on Enter).
 
@@ -53,6 +54,9 @@ The history is RadReadConsole's own, not the console's, and is kept for the life
 F7 shows the history in a list, in a box above or below the line, as the console's own editor does:
 oldest at the top, starting on the newest. Up, Down, Page Up, Page Down, Home and End move,
 Enter puts the line picked in place of the current line (Up and Down then carry on from it), and Esc or F7 closes the list.
+
+F9 asks for a command number in a box, and puts that command in place of the current line.
+Commands are numbered from 0, the oldest, as in the F7 list.
 
 If the `RAD_HISTORY_PIPE` environment variable is set, F7 runs that program instead. The history goes to the program's input (oldest first,
 one line each), and the line the program writes out replaces the current line. Any program that picks a line

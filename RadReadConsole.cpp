@@ -538,9 +538,173 @@ inline void ScreenInsert(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOf
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
-// F7 without RAD_HISTORY_PIPE: a list of the history in a box over the screen, as the console's own editor shows.
-// Oldest at the top, starting on the newest. Up, Down, Page Up, Page Down, Home and End move, Enter picks, Esc cancels.
-// lineTop and lineBottom are the rows the line being edited is on: the box goes above or below them, where there is more room.
+// A box drawn over the screen, as the console's own editor shows for F7 and F9, and put back when it closes.
+// It goes above or below the rows the line being edited is on (lineTop to lineBottom), where there is more room.
+class PopupBox
+{
+public:
+    PopupBox(HANDLE hOutput)
+        : m_hOutput(hOutput)
+    {
+    }
+
+    ~PopupBox()
+    {
+        if (m_open)
+        {
+            SMALL_RECT rc = m_rc;
+            WriteConsoleOutput(m_hOutput, m_saved.data(), Size(), { 0, 0 }, &rc);
+            SetConsoleCursorInfo(m_hOutput, &m_cursor);
+        }
+    }
+
+    PopupBox(const PopupBox&) = delete;
+    PopupBox& operator=(const PopupBox&) = delete;
+
+    // Room for inner columns (fewer if the window is narrower) and up to maxRows rows inside the border.
+    // Returns false if there isn't room for one row.
+    bool Open(SHORT lineTop, SHORT lineBottom, int inner, int maxRows, LPCTSTR title)
+    {
+        CONSOLE_SCREEN_BUFFER_INFO bi = {};
+        if (!GetConsoleScreenBufferInfo(m_hOutput, &bi))
+            return false;
+        const SMALL_RECT& win = bi.srWindow;
+
+        const int above = lineTop - win.Top;
+        const int below = win.Bottom - lineBottom;
+        m_rows = (std::min)((std::max)(above, below) - 2, maxRows);
+        m_inner = (std::min)(inner, win.Right - win.Left + 1 - 2);
+        if (m_rows < 1 || m_inner < 8)
+            return false;
+
+        m_rc.Left = win.Left;
+        m_rc.Right = SHORT(win.Left + m_inner + 1);
+        m_rc.Top = below >= above ? SHORT(lineBottom + 1) : SHORT(lineTop - (m_rows + 2));
+        m_rc.Bottom = SHORT(m_rc.Top + m_rows + 1);
+
+        m_saved.resize(size_t(m_inner + 2) * (m_rows + 2));
+        SMALL_RECT rc = m_rc;
+        if (!ReadConsoleOutput(m_hOutput, m_saved.data(), Size(), { 0, 0 }, &rc))
+            return false;
+        m_box.resize(m_saved.size());
+
+        normal = bi.wAttributes;
+        selected = WORD((normal & 0xFF00) | ((normal & 0x0F) << 4) | ((normal & 0xF0) >> 4));
+
+        GetConsoleCursorInfo(m_hOutput, &m_cursor);
+        CONSOLE_CURSOR_INFO hidden = m_cursor;
+        hidden.bVisible = FALSE;
+        SetConsoleCursorInfo(m_hOutput, &hidden);
+        m_open = true;
+
+        // The border, with the title in the top
+#ifdef UNICODE
+        const TCHAR chH = L'\x2500', chV = L'\x2502', chTL = L'\x250C', chTR = L'\x2510', chBL = L'\x2514', chBR = L'\x2518';
+#else
+        const TCHAR chH = '-', chV = '|', chTL = '+', chTR = '+', chBL = '+', chBR = '+';
+#endif
+        const int width = m_inner + 2, height = m_rows + 2;
+        for (int x = 0; x < width; ++x)
+        {
+            Cell(x, 0, chH, normal);
+            Cell(x, height - 1, chH, normal);
+        }
+        for (int y = 0; y < height; ++y)
+        {
+            Cell(0, y, chV, normal);
+            Cell(width - 1, y, chV, normal);
+        }
+        Cell(0, 0, chTL, normal);
+        Cell(width - 1, 0, chTR, normal);
+        Cell(0, height - 1, chBL, normal);
+        Cell(width - 1, height - 1, chBR, normal);
+        for (int i = 0; title[i] != TEXT('\0') && i + 2 < width - 1; ++i)
+            Cell(i + 2, 0, title[i], normal);
+        return true;
+    }
+
+    int rows() const { return m_rows; }
+    int inner() const { return m_inner; }
+
+    // Fill a row inside the border with text: from x on, padded with spaces. If it doesn't fit it ends with ...
+    // A wide character takes two cells, flagged as the leading and trailing halves.
+    // A control character or a surrogate pair (which a cell can't hold) is shown as ?
+    void Row(int y, int x, const std::tstring& text, WORD a)
+    {
+#ifdef UNICODE
+        const TCHAR chMore = L'\x2026';
+#else
+        const TCHAR chMore = '>';
+#endif
+        const DWORD length = DWORD(text.size());
+        const bool fits = x + int(GetPrintWidth(text.c_str(), 0, length)) <= m_inner;
+        for (DWORD k = 0; k < length; k = NextCharOffset(text.c_str(), length, k))
+        {
+            const bool other = IsCaretChar(text[k]) || IsSurrogatePair(text.c_str(), k, length);
+            const int cells = other ? 1 : int(GetCharCells(text.c_str(), k, length));
+            if (x + cells > (fits ? m_inner : m_inner - 1))
+                break;
+            if (cells == 2)
+            {
+                Cell(++x, y + 1, text[k], WORD(a | COMMON_LVB_LEADING_BYTE));
+                Cell(++x, y + 1, text[k], WORD(a | COMMON_LVB_TRAILING_BYTE));
+            }
+            else
+                Cell(++x, y + 1, other ? TEXT('?') : text[k], a);
+        }
+        if (!fits)
+            Cell(++x, y + 1, chMore, a);
+        while (x < m_inner)
+            Cell(++x, y + 1, TEXT(' '), a);
+    }
+
+    void Show()
+    {
+        SMALL_RECT rc = m_rc;
+        WriteConsoleOutput(m_hOutput, m_box.data(), Size(), { 0, 0 }, &rc);
+    }
+
+    WORD normal = 0;
+    WORD selected = 0;
+
+private:
+    COORD Size() const { return { SHORT(m_inner + 2), SHORT(m_rows + 2) }; }
+
+    void Cell(int x, int y, TCHAR c, WORD a)
+    {
+        CHAR_INFO& ci = m_box[size_t(y) * (m_inner + 2) + x];
+        ci.Char.tChar = c;
+        ci.Attributes = a;
+    }
+
+    HANDLE m_hOutput;
+    bool m_open = false;
+    SMALL_RECT m_rc = {};
+    int m_rows = 0;
+    int m_inner = 0;
+    std::vector<CHAR_INFO> m_saved;
+    std::vector<CHAR_INFO> m_box;
+    CONSOLE_CURSOR_INFO m_cursor = {};
+};
+
+// Read a key for a popup: returns false for Ctrl+C or if the read fails, which close it
+bool ReadPopupKey(HANDLE hInput, KEY_EVENT_RECORD& key)
+{
+    INPUT_RECORD ir = {};
+    DWORD read = 0;
+    while (ReadConsoleInput(hInput, &ir, 1, &read))
+    {
+        if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
+            continue;
+        key = ir.Event.KeyEvent;
+        return key.uChar.tChar != 3;
+    }
+    return false;
+}
+
+// F7 without RAD_HISTORY_PIPE: a list of the history, as the console's own editor shows.
+// Oldest at the top, numbered from 0, starting on the newest. Up, Down, Page Up, Page Down, Home and End move,
+// Enter picks, Esc or F7 closes it.
 // Returns the index in g_history of the line picked, or -1.
 int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
 {
@@ -548,127 +712,33 @@ int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
     if (count == 0)
         return -1;
 
-    CONSOLE_SCREEN_BUFFER_INFO bi = {};
-    if (!GetConsoleScreenBufferInfo(hOutput, &bi))
-        return -1;
-    const SMALL_RECT& win = bi.srWindow;
-
-    const int above = lineTop - win.Top;
-    const int below = win.Bottom - lineBottom;
-    const int space = (std::max)(above, below);
-    const int rows = (std::min)({ count, space - 2, 20 });   // Rows of history shown, inside the border
-    const int winWidth = win.Right - win.Left + 1;
-    if (rows < 1 || winWidth < 12)
-        return -1;
-
-#ifdef UNICODE
-    const TCHAR chH = L'\x2500', chV = L'\x2502', chTL = L'\x250C', chTR = L'\x2510', chBL = L'\x2514', chBR = L'\x2518', chMore = L'\x2026';
-#else
-    const TCHAR chH = '-', chV = '|', chTL = '+', chTR = '+', chBL = '+', chBR = '+', chMore = '>';
-#endif
-
-    // Each line numbered from 0, oldest first
     const int digits = int(std::to_string(count - 1).size());
     size_t longest = 0;
     for (const std::tstring& s : g_history)
         longest = (std::max)(longest, size_t(GetPrintWidth(s.c_str(), 0, DWORD(s.size()))));
-    const int inner = int((std::min)(size_t(winWidth - 2), digits + 2 + (std::max)(longest, size_t(8))));
-    const SHORT width = SHORT(inner + 2);
-    const SHORT height = SHORT(rows + 2);
-    SMALL_RECT rc;
-    rc.Left = win.Left;
-    rc.Right = SHORT(win.Left + width - 1);
-    rc.Top = below >= above ? SHORT(lineBottom + 1) : SHORT(lineTop - height);
-    rc.Bottom = SHORT(rc.Top + height - 1);
 
-    // What the box covers, to put back
-    const COORD size = { width, height };
-    const COORD origin = { 0, 0 };
-    std::vector<CHAR_INFO> saved(size_t(width) * height);
-    SMALL_RECT rcRead = rc;
-    if (!ReadConsoleOutput(hOutput, saved.data(), size, origin, &rcRead))
+    PopupBox box(hOutput);
+    if (!box.Open(lineTop, lineBottom, int(digits + 2 + (std::max)(longest, size_t(8))), (std::min)(count, 20), TEXT(" History ")))
         return -1;
-
-    CONSOLE_CURSOR_INFO cursor = {};
-    GetConsoleCursorInfo(hOutput, &cursor);
-    CONSOLE_CURSOR_INFO hidden = cursor;
-    hidden.bVisible = FALSE;
-    SetConsoleCursorInfo(hOutput, &hidden);
-
-    const WORD normal = bi.wAttributes;
-    const WORD selected = WORD((normal & 0xFF00) | ((normal & 0x0F) << 4) | ((normal & 0xF0) >> 4));
-    const LPCTSTR title = TEXT(" History ");
+    const int rows = (std::min)(count, box.rows());
 
     int sel = count - 1;
     int top = (std::max)(0, count - rows);
-    int result = -1;
-
-    std::vector<CHAR_INFO> box(saved.size());
-    for (bool done = false; !done; )
+    while (true)
     {
-        // Draw
-        auto put = [&](int x, int y, TCHAR c, WORD a) { CHAR_INFO& ci = box[size_t(y) * width + x]; ci.Char.tChar = c; ci.Attributes = a; };
-        for (int x = 0; x < width; ++x)
-        {
-            put(x, 0, chH, normal);
-            put(x, height - 1, chH, normal);
-        }
-        put(0, 0, chTL, normal);
-        put(width - 1, 0, chTR, normal);
-        put(0, height - 1, chBL, normal);
-        put(width - 1, height - 1, chBR, normal);
-        for (int i = 0; title[i] != TEXT('\0') && i + 2 < width - 1; ++i)
-            put(i + 2, 0, title[i], normal);
         for (int r = 0; r < rows; ++r)
         {
             const int i = top + r;
-            const WORD a = i == sel ? selected : normal;
-            put(0, r + 1, chV, normal);
-            put(width - 1, r + 1, chV, normal);
-
             TCHAR number[16];
             _stprintf_s(number, TEXT("%*d: "), digits, i);
-            const std::tstring& line = g_history[size_t(count - 1 - i)];
-            const DWORD length = DWORD(line.size());
-
-            int x = 0;
-            for (LPCTSTR p = number; *p != TEXT('\0') && x < inner; ++p)
-                put(++x, r + 1, *p, a);
-            // A wide character takes two cells, flagged as the leading and trailing halves.
-            // A control character or a surrogate pair (which a cell can't hold) is shown as ?
-            const bool fits = x + int(GetPrintWidth(line.c_str(), 0, length)) <= inner;
-            for (DWORD k = 0; k < length; k = NextCharOffset(line.c_str(), length, k))
-            {
-                const bool other = IsCaretChar(line[k]) || IsSurrogatePair(line.c_str(), k, length);
-                const int cells = other ? 1 : int(GetCharCells(line.c_str(), k, length));
-                if (x + cells > (fits ? inner : inner - 1))
-                    break;
-                if (cells == 2)
-                {
-                    put(++x, r + 1, line[k], WORD(a | COMMON_LVB_LEADING_BYTE));
-                    put(++x, r + 1, line[k], WORD(a | COMMON_LVB_TRAILING_BYTE));
-                }
-                else
-                    put(++x, r + 1, other ? TEXT('?') : line[k], a);
-            }
-            if (!fits)
-                put(++x, r + 1, chMore, a);
-            while (x < inner)
-                put(++x, r + 1, TEXT(' '), a);
+            box.Row(r, 0, number + g_history[size_t(count - 1 - i)], i == sel ? box.selected : box.normal);
         }
-        SMALL_RECT rcWrite = rc;
-        WriteConsoleOutput(hOutput, box.data(), size, origin, &rcWrite);
+        box.Show();
 
-        // Keys
-        INPUT_RECORD ir = {};
-        DWORD read = 0;
-        if (!ReadConsoleInput(hInput, &ir, 1, &read))
-            break;
-        if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
-            continue;
-        if (ir.Event.KeyEvent.uChar.tChar == 3)  // Ctrl+C
-            break;
-        switch (ir.Event.KeyEvent.wVirtualKeyCode)
+        KEY_EVENT_RECORD key = {};
+        if (!ReadPopupKey(hInput, key))
+            return -1;
+        switch (key.wVirtualKeyCode)
         {
         case VK_UP:     sel = (std::max)(0, sel - 1); break;
         case VK_DOWN:   sel = (std::min)(count - 1, sel + 1); break;
@@ -676,22 +746,60 @@ int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
         case VK_NEXT:   sel = (std::min)(count - 1, sel + rows); break;
         case VK_HOME:   sel = 0; break;
         case VK_END:    sel = count - 1; break;
-        case VK_RETURN: result = count - 1 - sel; done = true; break;
+        case VK_RETURN: return count - 1 - sel;
         case VK_ESCAPE:
         case VK_F7:
-            done = true;
-            break;
+            return -1;
         }
         if (sel < top)
             top = sel;
         else if (sel >= top + rows)
             top = sel - rows + 1;
     }
+}
 
-    SMALL_RECT rcRestore = rc;
-    WriteConsoleOutput(hOutput, saved.data(), size, origin, &rcRestore);
-    SetConsoleCursorInfo(hOutput, &cursor);
-    return result;
+// F9: a box to type the number of a command, as the F7 list numbers them (0 the oldest), as the console's own editor shows.
+// Enter picks, Esc closes it.
+// Returns the index in g_history of the line picked, or -1.
+int HistoryNumberPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
+{
+    const int count = int(g_history.size());
+    if (count == 0)
+        return -1;
+
+    const std::tstring prompt = TEXT("Enter command number: ");
+    const size_t digits = std::to_string(count - 1).size();
+    PopupBox box(hOutput);
+    if (!box.Open(lineTop, lineBottom, int(prompt.size() + digits + 1), 1, TEXT(" History ")))
+        return -1;
+
+    std::tstring number;
+    while (true)
+    {
+        box.Row(0, 0, prompt + number + TEXT('_'), box.normal);
+        box.Show();
+
+        KEY_EVENT_RECORD key = {};
+        if (!ReadPopupKey(hInput, key))
+            return -1;
+        const TCHAR ch = key.uChar.tChar;
+        if (key.wVirtualKeyCode == VK_RETURN)
+        {
+            if (number.empty())
+                return -1;
+            const int n = _ttoi(number.c_str());
+            return n < count ? count - 1 - n : -1;
+        }
+        else if (key.wVirtualKeyCode == VK_ESCAPE)
+            return -1;
+        else if (key.wVirtualKeyCode == VK_BACK)
+        {
+            if (!number.empty())
+                number.pop_back();
+        }
+        else if (ch >= TEXT('0') && ch <= TEXT('9') && number.size() < digits)
+            number += ch;
+    }
 }
 
 RadHighlightFunc g_highlight = nullptr;
@@ -990,6 +1098,7 @@ BOOL RadReadConsole(
     LPTSTR lpCharBuffer = (LPTSTR) lpBuffer;
     DWORD offset = 0;
     std::vector<Undo> undo;
+    std::vector<Undo> redo;     // The line as it was before each undo, for Ctrl+Y
 
     if (pInputControl != nullptr)
     {
@@ -1036,6 +1145,20 @@ BOOL RadReadConsole(
             undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
         const DWORD length = (std::min)(DWORD(text.size()), maxchars);
         ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, text.data(), length);
+    };
+
+    // The rows the line is on: F7 and F9 put their box above or below them
+    auto LineTop = [&]() { return Move(hOutput, GetConsoleCursorPosition(hOutput), -SHORT(GetPrintWidth(lpCharBuffer, 0, offset))).Y; };
+    auto LineBottom = [&]() { return Move(hOutput, GetConsoleCursorPosition(hOutput), SHORT(GetPrintWidth(lpCharBuffer, offset, *lpNumberOfCharsRead))).Y; };
+
+    // Put the history line picked from F7 or F9 (its index, or -1 for none) in place of the line
+    auto RecallPicked = [&](const int picked)
+    {
+        if (picked < 0)
+            return;
+        g_history_it = g_history.begin() + picked;   // Up and Down carry on from here
+        const std::tstring line = *g_history_it;
+        SetLine(line, DWORD(line.size()));
     };
 
     // The line as it is, with part of the last command copied over it from the cursor (F1, F2, F3)
@@ -1096,6 +1219,10 @@ BOOL RadReadConsole(
     DWORD read = 0;
     while (ReadConsoleInput(hConsoleInput, &ir, 1, &read))
     {
+        // A change to the line other than an undo or redo leaves nothing to redo
+        const std::tstring lineBefore(lpCharBuffer, *lpNumberOfCharsRead);
+        bool undoing = false;
+
         _ASSERTE(*lpNumberOfCharsRead >= offset);
         _ASSERTE(*lpNumberOfCharsRead <= nNumberOfCharsToRead);
         switch (ir.EventType)
@@ -1390,20 +1517,13 @@ BOOL RadReadConsole(
                             SetLine(std::tstring(buffer, chars), chars);
                     }
                     else
-                    {
-                        // The rows the line is on, the list goes above or below them
-                        const COORD pos = GetConsoleCursorPosition(hOutput);
-                        const COORD start = Move(hOutput, pos, -SHORT(GetPrintWidth(lpCharBuffer, 0, offset)));
-                        const COORD end = Move(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, offset, *lpNumberOfCharsRead)));
-                        const int picked = HistoryPopup(hConsoleInput, hOutput, start.Y, end.Y);
-                        if (picked >= 0)
-                        {
-                            g_history_it = g_history.begin() + picked;   // Up and Down carry on from here
-                            const std::tstring line = *g_history_it;
-                            SetLine(line, DWORD(line.size()));
-                        }
-                    }
+                        RecallPicked(HistoryPopup(hConsoleInput, hOutput, LineTop(), LineBottom()));
                 }
+                break;
+
+            case VK_F9:     // Recall a command by its number, as F7 lists them
+                if (ir.Event.KeyEvent.bKeyDown)
+                    RecallPicked(HistoryNumberPopup(hConsoleInput, hOutput, LineTop(), LineBottom()));
                 break;
 
             case VK_RETURN:
@@ -1501,6 +1621,7 @@ BOOL RadReadConsole(
                     {
                         if (!undo.empty())
                         {
+                            const Undo before = { Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) };
                             const Undo& u = undo.back();
                             switch (u.type)
                             {
@@ -1529,6 +1650,21 @@ BOOL RadReadConsole(
                                 break;
                             }
                             undo.pop_back();
+                            redo.push_back(before);
+                            undoing = true;
+                        }
+                    }
+                    else if (ir.Event.KeyEvent.wVirtualKeyCode == TEXT('Y') && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0))
+                    {
+                        // Redo: back to the line as it was before the last undo
+                        if (!redo.empty())
+                        {
+                            const Undo r = redo.back();
+                            redo.pop_back();
+                            undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
+                            ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, r.data.c_str(), DWORD(r.data.size()));
+                            ScreenMoveCursor(hOutput, lpCharBuffer, &offset, r.offset);
+                            undoing = true;
                         }
                     }
                     else if (ir.Event.KeyEvent.uChar.tChar != TEXT('\0'))
@@ -1593,6 +1729,9 @@ BOOL RadReadConsole(
             break;
         }
         }
+
+        if (!undoing && !redo.empty() && lineBefore.compare(0, lineBefore.size(), lpCharBuffer, *lpNumberOfCharsRead) != 0)
+            redo.clear();
 
         // After every edit (only redrawn when the text changed)
         highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset);
