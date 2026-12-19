@@ -25,7 +25,8 @@ Keys
 | Backspace, Delete | delete a character, or a word with Ctrl |
 | Esc | clear the line |
 | Insert | switch between insert and overwrite |
-| Ctrl+V | paste: line breaks become `_` |
+| Ctrl+V | paste: each line but the last runs as a command, as if typed and Enter pressed, and the last is left to edit |
+| Ctrl+C | drop the line (shown as `^C`) and any pasted lines still to come |
 | Ctrl+Z | undo |
 | F7 | [pick from the history](#history) |
 | Alt+F7 | clear the history |
@@ -34,6 +35,14 @@ Keys
 F1 to F6, F8 and Alt+F7 work as they do in the console's own editor. F9 (a command by its number) isn't supported.
 
 The line stops growing when it fills the buffer (less the two characters for the `\r\n` added on Enter).
+
+While reading, processed input (`ENABLE_PROCESSED_INPUT`) is turned off so that Ctrl+C comes as a key. It ends the read
+with an empty line, then sends the Ctrl+C signal (`GenerateConsoleCtrlEvent`) as the key would have:
+so cmd still asks "Terminate batch job (Y/N)?" at a `set /p` in a batch file.
+
+Wide characters (Chinese, Japanese, Korean, most emoji) take two cells, and a character made of a surrogate pair
+is moved over, deleted and undone as one. A wide character that doesn't fit at the end of a row is put on the next row
+by the console, leaving a blank cell: that isn't allowed for, so the cursor is a cell out after it.
 
 History
 -------
@@ -60,7 +69,8 @@ Aliases
 
 On Enter the line's first word is looked up in the console aliases for the executable (`doskey` macros),
 and the line is replaced by the alias, as the console's own editor does.
-`$1` to `$9`, `$*`, `$G`, `$L`, `$B` and `$T` are replaced. `$T` doesn't split the line in two, it becomes `&`.
+`$1` to `$9`, `$*`, `$G`, `$L`, `$B` and `$T` are replaced. `$T` separates commands, as in the console:
+the first is returned and the others are returned by the next reads, shown as if typed (but not added to the history).
 
 API
 ---
@@ -100,7 +110,7 @@ filled with the console's attribute; set the attribute for each character to col
 
 ### ExpandAlias
 
-Replaces the line with its console alias, as [on Enter](#aliases).
+Replaces the line with its console alias, as [on Enter](#aliases), except that it only gives one line: `$T` becomes `&`.
 
 Building
 --------

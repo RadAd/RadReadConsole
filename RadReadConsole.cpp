@@ -171,6 +171,16 @@ namespace
 
 std::deque<std::tstring> g_history;    // Newest first
 
+// Lines to give the next reads, as if typed: the rest of a paste of several lines, or the commands after a doskey macro's $T
+struct PendingLine
+{
+    std::tstring text;
+    bool complete;  // Ended as if Enter was pressed, otherwise left to edit (the last line of a paste)
+    bool typed;     // Added to the history and its alias expanded (not the commands after a $T)
+};
+std::deque<PendingLine> g_pending;
+
+
 // Add a line to the history: a repeat of the last command isn't added twice
 void AddHistory(const std::tstring& line)
 {
@@ -199,7 +209,7 @@ TCHAR ReadKeyChar(HANDLE hConsoleInput)
         case VK_ESCAPE:
             return TEXT('\0');
         default:
-            return ir.Event.KeyEvent.uChar.tChar;
+            return ir.Event.KeyEvent.uChar.tChar != 3 ? ir.Event.KeyEvent.uChar.tChar : TEXT('\0');   // Ctrl+C cancels too
         }
     }
     return TEXT('\0');
@@ -225,7 +235,8 @@ std::vector<std::tstring> split(const std::tstring& str, const TCHAR delim)
     return result;
 }
 
-inline bool IsDoubleWidth(const TCHAR ch)
+// Shown as two characters: ^A to ^Z
+inline bool IsCaretChar(const TCHAR ch)
 {
     switch (ch)
     {
@@ -237,13 +248,83 @@ inline bool IsDoubleWidth(const TCHAR ch)
     }
 }
 
+// East Asian wide and full width characters and emoji, which take two cells in the console
+inline bool IsWideCodePoint(const UINT32 c)
+{
+    static const struct { UINT32 first, last; } wide[] = {
+        { 0x1100, 0x115F }, { 0x231A, 0x231B }, { 0x2329, 0x232A }, { 0x23E9, 0x23EC }, { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 },
+        { 0x25FD, 0x25FE }, { 0x2614, 0x2615 }, { 0x2648, 0x2653 }, { 0x267F, 0x267F }, { 0x2693, 0x2693 }, { 0x26A1, 0x26A1 },
+        { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE }, { 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE }, { 0x26D4, 0x26D4 }, { 0x26EA, 0x26EA },
+        { 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 }, { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD }, { 0x2705, 0x2705 }, { 0x270A, 0x270B },
+        { 0x2728, 0x2728 }, { 0x274C, 0x274C }, { 0x274E, 0x274E }, { 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 },
+        { 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF }, { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 }, { 0x2B55, 0x2B55 },
+        { 0x2E80, 0x303E }, { 0x3041, 0x33FF }, { 0x3400, 0x4DBF }, { 0x4E00, 0x9FFF }, { 0xA000, 0xA4CF }, { 0xA960, 0xA97F },
+        { 0xAC00, 0xD7A3 }, { 0xF900, 0xFAFF }, { 0xFE10, 0xFE19 }, { 0xFE30, 0xFE6F }, { 0xFF00, 0xFF60 }, { 0xFFE0, 0xFFE6 },
+        { 0x16FE0, 0x18CFF }, { 0x1B000, 0x1B2FF }, { 0x1F004, 0x1F004 }, { 0x1F0CF, 0x1F0CF }, { 0x1F18E, 0x1F18E },
+        { 0x1F191, 0x1F19A }, { 0x1F200, 0x1F2FF }, { 0x1F300, 0x1F64F }, { 0x1F680, 0x1F6FF }, { 0x1F7E0, 0x1F7EB },
+        { 0x1F90C, 0x1F9FF }, { 0x1FA70, 0x1FAFF }, { 0x20000, 0x3FFFD },
+    };
+    for (const auto& r : wide)
+        if (c >= r.first && c <= r.last)
+            return true;
+    return false;
+}
+
+inline bool IsSurrogatePair(LPCTSTR lpStr, const DWORD i, const DWORD end)
+{
+#ifdef UNICODE
+    return i + 1 < end && IS_HIGH_SURROGATE(lpStr[i]) && IS_LOW_SURROGATE(lpStr[i + 1]);
+#else
+    UNREFERENCED_PARAMETER(lpStr); UNREFERENCED_PARAMETER(i); UNREFERENCED_PARAMETER(end);
+    return false;
+#endif
+}
+
+// The cells the character at lpStr[i] takes on screen: 0 for the second half of a surrogate pair
+inline DWORD GetCharCells(LPCTSTR lpStr, const DWORD i, const DWORD end)
+{
+    const TCHAR ch = lpStr[i];
+    if (IsCaretChar(ch))
+        return 2;
+#ifdef UNICODE
+    if (IS_LOW_SURROGATE(ch) && i > 0 && IS_HIGH_SURROGATE(lpStr[i - 1]))
+        return 0;
+    if (IsSurrogatePair(lpStr, i, end))
+        return IsWideCodePoint(0x10000 + ((UINT32(ch) - 0xD800) << 10) + (UINT32(lpStr[i + 1]) - 0xDC00)) ? 2 : 1;
+    return IsWideCodePoint(ch) ? 2 : 1;
+#else
+    UNREFERENCED_PARAMETER(end);
+    return 1;
+#endif
+}
+
+// The cells lpStr[begin, end) takes on screen.
+// (A wide character that would be split at the end of a row goes on the next row on screen, leaving a cell blank: that isn't allowed for.)
 inline DWORD GetPrintWidth(LPCTSTR lpStr, const DWORD begin, const DWORD end)
 {
     _ASSERTE(begin <= end);
     DWORD w = 0;
     for (DWORD i = begin; i < end; ++i)
-        w += IsDoubleWidth(lpStr[i]) ? 2 : 1;
+        w += GetCharCells(lpStr, i, end);
     return w;
+}
+
+// The offset of the character before or after offset, keeping surrogate pairs together
+inline DWORD PrevCharOffset(LPCTSTR lpStr, DWORD offset)
+{
+    if (offset == 0)
+        return 0;
+    --offset;
+    if (offset > 0 && IsSurrogatePair(lpStr, offset - 1, offset + 1))
+        --offset;
+    return offset;
+}
+
+inline DWORD NextCharOffset(LPCTSTR lpStr, const DWORD length, DWORD offset)
+{
+    if (offset >= length)
+        return length;
+    return offset + (IsSurrogatePair(lpStr, offset, length) ? 2 : 1);
 }
 
 inline COORD GetConsoleCursorPosition(const HANDLE h)
@@ -409,7 +490,7 @@ inline void ScreenEraseBack(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumbe
     const COORD pos = GetConsoleCursorPosition(hOutput);
     DWORD written = 0;
     RadWriteConsoleOutputCharacter(hOutput, lpCharBuffer + newoffset, *lpNumberOfCharsRead - newoffset, pos, &written);
-    FillConsoleOutputCharacter(hOutput, TEXT(' '), -diff, Move(hOutput, pos, SHORT(written)), &written);
+    FillConsoleOutputCharacter(hOutput, TEXT(' '), -diff, Move(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, newoffset, *lpNumberOfCharsRead))), &written);
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
@@ -423,7 +504,7 @@ inline void ScreenEraseForward(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNu
     const COORD pos = GetConsoleCursorPosition(hOutput);
     DWORD written = 0;
     RadWriteConsoleOutputCharacter(hOutput, lpCharBuffer + offset, *lpNumberOfCharsRead - offset, pos, &written);
-    FillConsoleOutputCharacter(hOutput, TEXT(' '), width, Move(hOutput, pos, SHORT(written)), &written);
+    FillConsoleOutputCharacter(hOutput, TEXT(' '), width, Move(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, offset, *lpNumberOfCharsRead))), &written);
     _ASSERTE(offset <= *lpNumberOfCharsRead);
 }
 
@@ -452,7 +533,7 @@ inline void ScreenInsert(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOf
 
     COORD pos = GetConsoleCursorPosition(hOutput);
     RadWriteConsole(hOutput, BUFFER_X(lpCharBuffer, lpNumberOfCharsRead, *poffset), nullptr, nullptr);
-    pos.Y -= CalcScroll(hOutput, pos, (SHORT) (*lpNumberOfCharsRead - *poffset));
+    pos.Y -= CalcScroll(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, *poffset, *lpNumberOfCharsRead)));
     SetConsoleCursorPosition(hOutput, pos);
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
@@ -490,7 +571,7 @@ int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
     const int digits = int(std::to_string(count - 1).size());
     size_t longest = 0;
     for (const std::tstring& s : g_history)
-        longest = (std::max)(longest, s.size());
+        longest = (std::max)(longest, size_t(GetPrintWidth(s.c_str(), 0, DWORD(s.size()))));
     const int inner = int((std::min)(size_t(winWidth - 2), digits + 2 + (std::max)(longest, size_t(8))));
     const SHORT width = SHORT(inner + 2);
     const SHORT height = SHORT(rows + 2);
@@ -547,19 +628,33 @@ int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
 
             TCHAR number[16];
             _stprintf_s(number, TEXT("%*d: "), digits, i);
-            std::tstring text = number;
-            text += g_history[size_t(count - 1 - i)];
-            for (TCHAR& c : text)
-                if (c < TEXT(' '))
-                    c = TEXT('?');
-            if (int(text.size()) > inner)
+            const std::tstring& line = g_history[size_t(count - 1 - i)];
+            const DWORD length = DWORD(line.size());
+
+            int x = 0;
+            for (LPCTSTR p = number; *p != TEXT('\0') && x < inner; ++p)
+                put(++x, r + 1, *p, a);
+            // A wide character takes two cells, flagged as the leading and trailing halves.
+            // A control character or a surrogate pair (which a cell can't hold) is shown as ?
+            const bool fits = x + int(GetPrintWidth(line.c_str(), 0, length)) <= inner;
+            for (DWORD k = 0; k < length; k = NextCharOffset(line.c_str(), length, k))
             {
-                text.resize(size_t(inner));
-                text.back() = chMore;
+                const bool other = IsCaretChar(line[k]) || IsSurrogatePair(line.c_str(), k, length);
+                const int cells = other ? 1 : int(GetCharCells(line.c_str(), k, length));
+                if (x + cells > (fits ? inner : inner - 1))
+                    break;
+                if (cells == 2)
+                {
+                    put(++x, r + 1, line[k], WORD(a | COMMON_LVB_LEADING_BYTE));
+                    put(++x, r + 1, line[k], WORD(a | COMMON_LVB_TRAILING_BYTE));
+                }
+                else
+                    put(++x, r + 1, other ? TEXT('?') : line[k], a);
             }
-            text.resize(size_t(inner), TEXT(' '));
-            for (int x = 0; x < inner; ++x)
-                put(x + 1, r + 1, text[size_t(x)], a);
+            if (!fits)
+                put(++x, r + 1, chMore, a);
+            while (x < inner)
+                put(++x, r + 1, TEXT(' '), a);
         }
         SMALL_RECT rcWrite = rc;
         WriteConsoleOutput(hOutput, box.data(), size, origin, &rcWrite);
@@ -571,6 +666,8 @@ int HistoryPopup(HANDLE hInput, HANDLE hOutput, SHORT lineTop, SHORT lineBottom)
             break;
         if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
             continue;
+        if (ir.Event.KeyEvent.uChar.tChar == 3)  // Ctrl+C
+            break;
         switch (ir.Event.KeyEvent.wVirtualKeyCode)
         {
         case VK_UP:     sel = (std::max)(0, sel - 1); break;
@@ -624,14 +721,12 @@ public:
         std::vector<WORD> attributes(length, m_defaultAttribute);
         g_highlight(lpCharBuffer, length, attributes.data(), m_defaultAttribute);
 
-        // One attribute per cell: a control character is shown as two cells (^A)
+        // One attribute per cell: a control character (^A) or a wide character takes two cells, the second half of a surrogate pair none
         std::vector<WORD> cells;
         cells.reserve(length);
         for (DWORD i = 0; i < length; ++i)
         {
-            cells.push_back(attributes[i]);
-            if (IsDoubleWidth(lpCharBuffer[i]))
-                cells.push_back(attributes[i]);
+            cells.insert(cells.end(), GetCharCells(lpCharBuffer, i, length), attributes[i]);
         }
 
         const COORD start = Move(m_hOutput, GetConsoleCursorPosition(m_hOutput), -SHORT(GetPrintWidth(lpCharBuffer, 0, offset)));
@@ -670,7 +765,7 @@ BOOL RadWriteConsole(
     DWORD NumberOfCharsWritten;
     DWORD begin = 0;
     for (DWORD end = begin; end < nNumberOfCharsToWrite; ++end)
-        if (IsDoubleWidth(lpCharBuffer[end]))
+        if (IsCaretChar(lpCharBuffer[end]))
         {
             if (!WriteConsole(hConsoleOutput, lpCharBuffer + begin, end - begin, &NumberOfCharsWritten, lpReserved)) return FALSE;
             if (lpNumberOfCharsWritten) *lpNumberOfCharsWritten += NumberOfCharsWritten;
@@ -696,14 +791,14 @@ BOOL RadWriteConsoleOutputCharacter(
     DWORD NumberOfCharsWritten;
     DWORD begin = 0;
     for (DWORD end = begin; end < nLength; ++end)
-        if (IsDoubleWidth(lpCharacter[end]))
+        if (IsCaretChar(lpCharacter[end]))
         {
             if (!WriteConsoleOutputCharacter(hConsoleOutput, lpCharacter + begin, end - begin, dwWriteCoord, &NumberOfCharsWritten)) return FALSE;
-            dwWriteCoord = Move(hConsoleOutput, dwWriteCoord, SHORT(NumberOfCharsWritten));
+            dwWriteCoord = Move(hConsoleOutput, dwWriteCoord, SHORT(GetPrintWidth(lpCharacter, begin, end)));  // Cells, not characters written
             *lpNumberOfCharsWritten += NumberOfCharsWritten;
             const TCHAR chevron[] = { TEXT('^'), TCHAR(TEXT('A') + lpCharacter[end] - 1) };
             if (!WriteConsoleOutputCharacter(hConsoleOutput, ARRAY_X(chevron), dwWriteCoord, &NumberOfCharsWritten)) return FALSE;
-            dwWriteCoord = Move(hConsoleOutput, dwWriteCoord, SHORT(NumberOfCharsWritten));
+            dwWriteCoord = Move(hConsoleOutput, dwWriteCoord, 2);
             *lpNumberOfCharsWritten += NumberOfCharsWritten;
             begin = end + 1;
         }
@@ -713,10 +808,16 @@ BOOL RadWriteConsoleOutputCharacter(
     return TRUE;
 }
 
-void ExpandAlias(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumberOfCharsToRead)
+// Replace the line with its console alias (doskey macro).
+// With rest, each $T starts another command: the first is left in the buffer and the others are added to rest.
+// Without, $T becomes &.
+static void ExpandAliasLines(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumberOfCharsToRead, std::vector<std::tstring>* rest)
 {
     if (*lpNumberOfCharsRead <= 0 || lpCharBuffer[0] == TEXT(' '))
         return;
+
+    // Whether n more characters fit, leaving room for "\r\n"
+    auto fits = [&](size_t n) { return *lpNumberOfCharsRead + n + 2 <= nNumberOfCharsToRead; };
 
     // Find alias
     static LPTSTR lpExeName = nullptr;
@@ -757,9 +858,9 @@ void ExpandAlias(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumber
                 break;
 
             case TEXT('T'): case TEXT('t'):
-                // TODO This is not correct behaviour - it should return here and then on the next call return the rest
+                // Separate commands: split apart below, or & when the caller only takes one line
                 StrErase(lpCharBuffer, lpNumberOfCharsRead, r, 2);
-                StrInsert(lpCharBuffer, lpNumberOfCharsRead, r, TEXT('&'));
+                StrInsert(lpCharBuffer, lpNumberOfCharsRead, r, rest != nullptr ? TEXT('\0') : TEXT('&'));
                 ++r;
                 break;
 
@@ -776,14 +877,14 @@ void ExpandAlias(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumber
             {
                 const unsigned int c = lpCharBuffer[r + 1] - TEXT('0');
                 StrErase(lpCharBuffer, lpNumberOfCharsRead, r, 2);
-                if (c < args.size())
+                if (c < args.size() && fits(args[c].size()))
                     r += StrInsert(lpCharBuffer, lpNumberOfCharsRead, r, args[c].c_str());
             }
             break;
 
             case TEXT('*'):
                 StrErase(lpCharBuffer, lpNumberOfCharsRead, r, 2);
-                for (size_t c = 1; c < args.size(); ++c)
+                for (size_t c = 1; c < args.size() && fits(args[c].size() + 1); ++c)
                 {
                     if (c != 1)
                     {
@@ -799,7 +900,28 @@ void ExpandAlias(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumber
                 break;
             }
         }
+
+        if (rest != nullptr)
+        {
+            // The first command stays in the buffer, the rest (without leading spaces) are returned
+            const std::tstring all(lpCharBuffer, *lpNumberOfCharsRead);
+            std::vector<std::tstring> commands = split(all, TEXT('\0'));
+            if (commands.empty())
+                commands.emplace_back();
+            *lpNumberOfCharsRead = DWORD(commands[0].size());
+            for (size_t c = 1; c < commands.size(); ++c)
+            {
+                const size_t start = commands[c].find_first_not_of(TEXT(" \t"));
+                if (start != std::tstring::npos)
+                    rest->push_back(commands[c].substr(start));
+            }
+        }
     }
+}
+
+void ExpandAlias(LPDWORD lpNumberOfCharsRead, LPTSTR lpCharBuffer, DWORD nNumberOfCharsToRead)
+{
+    ExpandAliasLines(lpNumberOfCharsRead, lpCharBuffer, nNumberOfCharsToRead, nullptr);
 }
 
 struct Undo
@@ -830,12 +952,17 @@ BOOL RadReadConsole(
         return ReadConsole(hConsoleInput, lpBuffer, nNumberOfCharsToRead, lpNumberOfCharsRead, pInputControl);
     }
 
+    // Ctrl+C comes as a key instead of a signal while reading, so it can drop the line as the console's own editor does
+    SaveConsoleMode save_mode_input(hConsoleInput);
+    const bool ctrlc = (mode_input & ENABLE_PROCESSED_INPUT) != 0;
+    if (ctrlc && !SetConsoleMode(hConsoleInput, mode_input & ~ENABLE_PROCESSED_INPUT))
+        OutputDebugString(TEXT("Error SetConsoleMode hConsoleInput\n"));
+
     mode_input |= ENABLE_INSERT_MODE;
 
     // TODO Original only return max nNumberOfCharsToRead to buffer even though it accepts the whole line before returning. Next call returns the next characters.
     // TODO If nNumberOfCharsToRead is less than 128 seems to use an internal buffer of 128
     // TODO Original seems to use an internal buffer that is not copied to until returning
-    // TODO Check for nNumberOfCharsToRead when inserting
 
     const HANDLE hOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     SaveConsoleMode save_mode_output(hOutput);
@@ -922,6 +1049,49 @@ BOOL RadReadConsole(
         SetLine(text, end);
     };
 
+    // End the line, as Enter does. When typed, it is added to the history and its alias expanded:
+    // the commands after a $T in the alias come in the next reads.
+    auto Finish = [&](const bool typed) -> BOOL
+    {
+        if (offset < *lpNumberOfCharsRead)
+            ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
+
+        if (typed)
+        {
+            if (*lpNumberOfCharsRead > 0)
+                AddHistory(std::tstring(lpCharBuffer, *lpNumberOfCharsRead));
+
+            std::vector<std::tstring> rest;
+            ExpandAliasLines(lpNumberOfCharsRead, lpCharBuffer, nNumberOfCharsToRead, &rest);
+            for (auto it = rest.rbegin(); it != rest.rend(); ++it)
+                g_pending.push_front({ *it, true, false });
+        }
+
+        const TCHAR text[] = TEXT("\r\n");
+        StrAppend(lpCharBuffer, lpNumberOfCharsRead, text);
+        RadWriteConsole(hOutput, ARRAY_X(text) - 1, nullptr, nullptr);
+        SetConsoleCursorInfo(hOutput, &cursor);
+        return TRUE;
+    };
+
+    // A line still to come from a paste or a $T: shown and given to this read as if typed
+    if (!g_pending.empty() && *lpNumberOfCharsRead == 0)
+    {
+        const PendingLine next = g_pending.front();
+        g_pending.pop_front();
+        std::tstring text = next.text;
+        if (text.size() > maxchars)
+            text.resize(maxchars);
+        if (!text.empty())
+            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, text.c_str());
+        highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset);
+        if (next.complete)
+            return Finish(next.typed);
+    }
+
+    // The first half of a surrogate pair typed, waiting for the second
+    TCHAR highSurrogate = TEXT('\0');
+
     INPUT_RECORD ir = {};
     DWORD read = 0;
     while (ReadConsoleInput(hConsoleInput, &ir, 1, &read))
@@ -949,7 +1119,7 @@ BOOL RadReadConsole(
                     }
                     else
                     {
-                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, offset - 1);
+                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, PrevCharOffset(lpCharBuffer, offset));
                     }
                 }
                 break;
@@ -964,7 +1134,7 @@ BOOL RadReadConsole(
                     }
                     else
                     {
-                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, offset + 1);
+                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, NextCharOffset(lpCharBuffer, *lpNumberOfCharsRead, offset));
                     }
                 }
                 break;
@@ -1040,7 +1210,7 @@ BOOL RadReadConsole(
 
             case VK_F1:     // Copy one character from the last command
                 if (ir.Event.KeyEvent.bKeyDown && !g_history.empty() && offset < g_history.front().size() && offset < maxchars)
-                    CopyFromLast(offset + 1);
+                    CopyFromLast(NextCharOffset(g_history.front().c_str(), DWORD(g_history.front().size()), offset));
                 break;
 
             case VK_F2:     // Copy the last command up to the next character typed
@@ -1131,8 +1301,9 @@ BOOL RadReadConsole(
                     }
                     else
                     {
-                        undo.push_back({ Undo::ERASE_BACKWARD, offset, std::tstring(lpCharBuffer + offset - 1, 1) });
-                        ScreenEraseBack(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, 1);
+                        const DWORD length = offset - PrevCharOffset(lpCharBuffer, offset);   // A surrogate pair together
+                        undo.push_back({ Undo::ERASE_BACKWARD, offset, std::tstring(lpCharBuffer + offset - length, length) });
+                        ScreenEraseBack(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, length);
                     }
                 }
                 break;
@@ -1149,8 +1320,9 @@ BOOL RadReadConsole(
                     }
                     else
                     {
-                        undo.push_back({ Undo::ERASE_FORWARD, offset, std::tstring(lpCharBuffer + offset, 1) });
-                        ScreenEraseForward(hOutput, lpCharBuffer, lpNumberOfCharsRead, offset, 1);
+                        const DWORD length = NextCharOffset(lpCharBuffer, *lpNumberOfCharsRead, offset) - offset;   // A surrogate pair together
+                        undo.push_back({ Undo::ERASE_FORWARD, offset, std::tstring(lpCharBuffer + offset, length) });
+                        ScreenEraseForward(hOutput, lpCharBuffer, lpNumberOfCharsRead, offset, length);
                     }
                 }
                 break;
@@ -1175,6 +1347,9 @@ BOOL RadReadConsole(
                         std::unique_ptr<HANDLE, HANDLE_Deleter> hInputWritePipe;
                         std::unique_ptr<HANDLE, HANDLE_Deleter> hOutputReadPipe;
                         PROCESS_INFORMATION pi = {};
+                        // The program gets the input mode as it was (Ctrl+C a signal), until the end of this block
+                        SaveConsoleMode mode_while_picking(hConsoleInput);
+                        SetConsoleMode(hConsoleInput, save_mode_input.mode());
                         if (!CreateProcess(command, &pi, &hInputWritePipe, &hOutputReadPipe))
                         {
                             COORD resetpos = GetConsoleCursorPosition(hOutput);
@@ -1233,27 +1408,28 @@ BOOL RadReadConsole(
 
             case VK_RETURN:
                 if (ir.Event.KeyEvent.bKeyDown && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
-                {
-                    if (offset < *lpNumberOfCharsRead)
-                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
-
-                    if (*lpNumberOfCharsRead > 0)
-                        AddHistory(std::tstring(lpCharBuffer, *lpNumberOfCharsRead));
-
-                    ExpandAlias(lpNumberOfCharsRead, lpCharBuffer, nNumberOfCharsToRead);
-
-                    const TCHAR text[] = TEXT("\r\n");
-                    StrAppend(lpCharBuffer, lpNumberOfCharsRead, text);
-                    RadWriteConsole(hOutput, ARRAY_X(text) - 1, nullptr, nullptr);
-                    SetConsoleCursorInfo(hOutput, &cursor);
-                    return TRUE;
-                }
+                    return Finish(true);
                 break;
 
             default:
                 if (ir.Event.KeyEvent.bKeyDown)
                 {
-                    if (pInputControl != nullptr
+                    if (ctrlc && ir.Event.KeyEvent.uChar.tChar == 3)
+                    {
+                        // Ctrl+C: drop the line, and any lines still to come from a paste, as the console's own editor does
+                        g_pending.clear();
+                        if (offset < *lpNumberOfCharsRead)
+                            ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
+                        RadWriteConsole(hOutput, TEXT("^C"), 2, nullptr, nullptr);
+                        *lpNumberOfCharsRead = 0;
+                        offset = 0;
+                        Finish(false);
+                        // And signal it, as the key does when it isn't read as a key: in a batch file cmd then asks
+                        // "Terminate batch job (Y/N)?"
+                        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                        return TRUE;
+                    }
+                    else if (pInputControl != nullptr
                         && ir.Event.KeyEvent.uChar.tChar < (8 * sizeof(pInputControl->dwCtrlWakeupMask))
                         && (pInputControl->dwCtrlWakeupMask & (1 << ir.Event.KeyEvent.uChar.tChar)))
                     {
@@ -1282,23 +1458,43 @@ BOOL RadReadConsole(
                         }
                         CloseClipboard();
 
-                        // TODO Maybe hold on to extra lines for next call to RadReadConsole
-                        // Trailing newlines are dropped, the others become underscores
+                        // Line breaks at the end are dropped, so the last line is left to edit rather than run.
+                        // Each line before it is a command, as if typed and Enter pressed: the first is ended here,
+                        // the others come in the next reads.
                         while (!clip.empty() && (clip.back() == L'\r' || clip.back() == L'\n'))
                             clip.pop_back();
-                        std::replace(clip.begin(), clip.end(), L'\r', L'_');
-                        std::replace(clip.begin(), clip.end(), L'\n', L'_');
+                        std::vector<std::wstring> lines(1);
+                        for (size_t k = 0; k < clip.size(); ++k)
+                        {
+                            if (clip[k] == L'\r' || clip[k] == L'\n')
+                            {
+                                if (clip[k] == L'\r' && k + 1 < clip.size() && clip[k + 1] == L'\n')
+                                    ++k;
+                                lines.emplace_back();
+                            }
+                            else
+                                lines.back() += clip[k];
+                        }
 
                         // Only as much as fits in the buffer
+                        std::wstring& first = lines.front();
                         const DWORD room = maxchars > *lpNumberOfCharsRead ? maxchars - *lpNumberOfCharsRead : 0;
-                        if (clip.size() > room)
-                            clip.resize(room);
+                        if (first.size() > room)
+                            first.resize(room);
 
-                        if (!clip.empty())
+                        if (!first.empty())
                         {
                             // TODO if (mode_input & ENABLE_INSERT_MODE)
-                            undo.push_back({ Undo::INSERT, offset, clip });
-                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, clip.c_str());
+                            undo.push_back({ Undo::INSERT, offset, first });
+                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, first.c_str());
+                        }
+
+                        if (lines.size() > 1)
+                        {
+                            for (size_t k = 1; k < lines.size(); ++k)
+                                g_pending.push_back({ lines[k], k + 1 < lines.size(), true });
+                            highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset);
+                            return Finish(true);
                         }
                     }
                     else if (ir.Event.KeyEvent.wVirtualKeyCode == TEXT('Z') && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0))
@@ -1337,28 +1533,56 @@ BOOL RadReadConsole(
                     }
                     else if (ir.Event.KeyEvent.uChar.tChar != TEXT('\0'))
                     {
-                        if (mode_input & ENABLE_INSERT_MODE)
+                        const TCHAR ch = ir.Event.KeyEvent.uChar.tChar;
+                        TCHAR typed[3] = { ch, TEXT('\0'), TEXT('\0') };
+#ifdef UNICODE
+                        // A character outside the BMP (eg an emoji) comes as two keys, a surrogate each: they go in together
+                        if (IS_HIGH_SURROGATE(ch))
                         {
-                            if (*lpNumberOfCharsRead >= maxchars)
+                            highSurrogate = ch;
+                            break;
+                        }
+                        if (IS_LOW_SURROGATE(ch) && highSurrogate != TEXT('\0'))
+                        {
+                            typed[0] = highSurrogate;
+                            typed[1] = ch;
+                        }
+                        highSurrogate = TEXT('\0');
+#endif
+                        const DWORD length = DWORD(_tcslen(typed));
+
+                        if ((mode_input & ENABLE_INSERT_MODE) || offset >= *lpNumberOfCharsRead)
+                        {
+                            if (*lpNumberOfCharsRead + length > maxchars)
                                 break;  // The buffer is full
-                            TCHAR buffer[] = TEXT("_");
-                            buffer[0] = ir.Event.KeyEvent.uChar.tChar;
-                            undo.push_back({ Undo::INSERT, offset, buffer });
-                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, buffer);
+                            undo.push_back({ Undo::INSERT, offset, typed });
+                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, typed);
                         }
                         else
                         {
-                            if (offset >= maxchars)
+                            // Overwrite the character at the cursor (both halves of a surrogate pair)
+                            const DWORD next = NextCharOffset(lpCharBuffer, *lpNumberOfCharsRead, offset);
+                            if (*lpNumberOfCharsRead - (next - offset) + length > maxchars)
                                 break;  // The buffer is full
+                            const DWORD oldWidth = GetPrintWidth(lpCharBuffer, offset, next);
+                            const DWORD newWidth = GetPrintWidth(typed, 0, length);
                             undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
-                            StrOverwrite(lpCharBuffer, lpNumberOfCharsRead, offset++, ir.Event.KeyEvent.uChar.tChar);
-                            RadWriteConsole(hOutput, &ir.Event.KeyEvent.uChar.tChar, 1, nullptr, nullptr);
-                            if (IsDoubleWidth(ir.Event.KeyEvent.uChar.tChar))
+                            if (oldWidth == newWidth)
                             {
-                                COORD pos = GetConsoleCursorPosition(hOutput);
-                                RadWriteConsole(hOutput, BUFFER_X(lpCharBuffer, lpNumberOfCharsRead, offset), nullptr, nullptr);
-                                pos.Y -= CalcScroll(hOutput, pos, (SHORT) (*lpNumberOfCharsRead - offset));
-                                SetConsoleCursorPosition(hOutput, pos);
+                                // Just write over it
+                                StrErase(lpCharBuffer, lpNumberOfCharsRead, offset, next - offset);
+                                StrInsert(lpCharBuffer, lpNumberOfCharsRead, offset, typed);
+                                RadWriteConsole(hOutput, typed, length, nullptr, nullptr);
+                                offset += length;
+                            }
+                            else
+                            {
+                                // The rest of the line moves
+                                std::tstring text(lpCharBuffer, *lpNumberOfCharsRead);
+                                text.replace(offset, next - offset, typed);
+                                const DWORD newoffset = offset + length;
+                                ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, text.c_str(), DWORD(text.size()));
+                                ScreenMoveCursor(hOutput, lpCharBuffer, &offset, newoffset);
                             }
                         }
                     }
