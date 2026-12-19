@@ -1,0 +1,105 @@
+RadReadConsole
+==============
+
+A replacement for the Windows console's line editor: a drop-in for `ReadConsoleW` in line input mode.
+It reads the keys itself (with `ReadConsoleInput`) and edits the line, so a program can add to it what the
+console's own editor can't do: syntax highlighting, a history picker, undo and paste.
+
+It is used by [RadLine](https://github.com/RadAd/RadLine) to replace cmd.exe's line editor.
+
+Keys
+----
+
+| Key | |
+|-----|-|
+| Left, Right | move the cursor, a word at a time with Ctrl |
+| Home, End | move to the start or end of the line |
+| Ctrl+Home, Ctrl+End | delete to the start or end of the line |
+| Up, Down (or F5) | the previous or next command in the history |
+| Page Up, Page Down | the oldest or newest command in the history |
+| F8 | the next older command that starts with the text before the cursor (again for the one after) |
+| F1, F3 | copy one character, or the rest, of the last command |
+| F2 _x_ | copy the last command up to the character _x_ |
+| F4 _x_ | delete up to the character _x_ |
+| F6 | insert Ctrl+Z (end of file) |
+| Backspace, Delete | delete a character, or a word with Ctrl |
+| Esc | clear the line |
+| Insert | switch between insert and overwrite |
+| Ctrl+V | paste: line breaks become `_` |
+| Ctrl+Z | undo |
+| F7 | [pick from the history](#history) |
+| Alt+F7 | clear the history |
+| Enter | end the line |
+
+F1 to F6, F8 and Alt+F7 work as they do in the console's own editor. F9 (a command by its number) isn't supported.
+
+The line stops growing when it fills the buffer (less the two characters for the `\r\n` added on Enter).
+
+History
+-------
+
+Each line entered is added to the history, unless it is the same as the last one.
+The history is RadReadConsole's own, not the console's, and is kept for the life of the process.
+
+F7 runs the program in the `RAD_HISTORY_PIPE` environment variable, writes the history to its input (oldest first,
+one line each) and puts the line it writes out in place of the current line. Any program that picks a line
+from its input will do, such as [fzf](https://github.com/junegunn/fzf):
+
+```
+set RAD_HISTORY_PIPE=fzf --tac --height=~10 --exact --scheme=history
+```
+
+`WriteHistory` writes the history to a file handle in the same order.
+
+Aliases
+-------
+
+On Enter the line's first word is looked up in the console aliases for the executable (`doskey` macros),
+and the line is replaced by the alias, as the console's own editor does.
+`$1` to `$9`, `$*`, `$G`, `$L`, `$B` and `$T` are replaced. `$T` doesn't split the line in two, it becomes `&`.
+
+API
+---
+
+```cpp
+#include "RadReadConsole.h"
+```
+
+### RadReadConsole
+
+```cpp
+BOOL RadReadConsole(HANDLE hConsoleInput, LPVOID lpBuffer, DWORD nNumberOfCharsToRead,
+    LPDWORD lpNumberOfCharsRead, PCONSOLE_READCONSOLE_CONTROL pInputControl);
+```
+
+The same as `ReadConsoleW`. If the input has neither line input nor echo on, it calls `ReadConsoleW`.
+
+`pInputControl` is optional:
+- `nInitialChars`: the line starts with this many characters already in the buffer (and on screen), with the cursor after them.
+- `dwCtrlWakeupMask`: a control character in the mask (eg `1 << '\t'` for Tab) ends the read, as `ReadConsoleW` does:
+  the line is returned without `\r\n`, one character longer, with the control character in place of the character at the cursor.
+  The screen isn't changed, so the caller can read the character it replaced from there.
+
+### RadSetHighlight
+
+```cpp
+typedef void (*RadHighlightFunc)(LPCWSTR line, DWORD length, WORD* attributes, WORD defaultAttribute);
+void RadSetHighlight(RadHighlightFunc highlight);
+```
+
+Sets a function to colour the line, or `nullptr` for none. It is called after each change, with `attributes`
+filled with the console's attribute; set the attribute for each character to colour it.
+
+### RadWriteConsole, RadWriteConsoleOutputCharacter
+
+`WriteConsole` and `WriteConsoleOutputCharacter`, showing control characters as `^A` the way the line editor does.
+
+### ExpandAlias
+
+Replaces the line with its console alias, as [on Enter](#aliases).
+
+Building
+--------
+
+Open `RadReadConsole.sln` in Visual Studio. It builds a static library, and `Test`, a program to try it:
+it reads lines with RadReadConsole until `exit`, and `switch` changes between RadReadConsole and `ReadConsoleW`.

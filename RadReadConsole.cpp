@@ -168,7 +168,46 @@ namespace
         return TRUE;
     }
 
-std::deque<std::tstring> g_history;
+std::deque<std::tstring> g_history;    // Newest first
+
+// Add a line to the history: a repeat of the last command isn't added twice
+void AddHistory(const std::tstring& line)
+{
+    if (!g_history.empty() && g_history.front() == line)
+        return;
+    g_history.push_front(line);
+}
+
+// Wait for a key and return its character: for F2 and F4, which take the character to search for.
+// Returns 0 for Escape or a key without a character, which cancels.
+TCHAR ReadKeyChar(HANDLE hConsoleInput)
+{
+    INPUT_RECORD ir = {};
+    DWORD read = 0;
+    while (ReadConsoleInput(hConsoleInput, &ir, 1, &read))
+    {
+        if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown)
+            continue;
+        switch (ir.Event.KeyEvent.wVirtualKeyCode)
+        {
+        case VK_SHIFT:
+        case VK_CONTROL:
+        case VK_MENU:
+        case VK_CAPITAL:
+            continue;
+        case VK_ESCAPE:
+            return TEXT('\0');
+        default:
+            return ir.Event.KeyEvent.uChar.tChar;
+        }
+    }
+    return TEXT('\0');
+}
+
+inline bool StartsWithI(const std::tstring& s, LPCTSTR prefix, DWORD length)
+{
+    return s.size() >= length && _tcsnicmp(s.c_str(), prefix, length) == 0;
+}
 
 std::vector<std::tstring> split(const std::tstring& str, const TCHAR delim)
 {
@@ -704,6 +743,44 @@ BOOL RadReadConsole(
 
     auto g_history_it = g_history.end();
 
+    // Leave room for the "\r\n" added on Enter
+    const DWORD maxchars = nNumberOfCharsToRead > 2 ? nNumberOfCharsToRead - 2 : 0;
+
+    // Replace the whole line (it can be undone) and put the cursor at newoffset
+    auto SetLine = [&](std::tstring text, DWORD newoffset)
+    {
+        if (text.size() > maxchars)
+            text.resize(maxchars);
+        if (text.size() == *lpNumberOfCharsRead && text.compare(0, text.size(), lpCharBuffer, *lpNumberOfCharsRead) == 0)
+        {
+            ScreenMoveCursor(hOutput, lpCharBuffer, &offset, (std::min)(newoffset, *lpNumberOfCharsRead));
+            return;
+        }
+        undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
+        ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, text.c_str(), DWORD(text.size()));
+        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, (std::min)(newoffset, *lpNumberOfCharsRead));
+    };
+
+    // Recall a history line, with the cursor at the end
+    auto Recall = [&](const std::tstring& text)
+    {
+        if (*lpNumberOfCharsRead > 0 && (undo.empty() || undo.back().type != Undo::REPLACE))
+            undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
+        const DWORD length = (std::min)(DWORD(text.size()), maxchars);
+        ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, text.data(), length);
+    };
+
+    // The line as it is, with part of the last command copied over it from the cursor (F1, F2, F3)
+    auto CopyFromLast = [&](DWORD end)
+    {
+        const std::tstring& last = g_history.front();
+        std::tstring text(lpCharBuffer, *lpNumberOfCharsRead);
+        if (text.size() < end)
+            text.resize(end);
+        text.replace(offset, end - offset, last, offset, end - offset);
+        SetLine(text, end);
+    };
+
     INPUT_RECORD ir = {};
     DWORD read = 0;
     while (ReadConsoleInput(hConsoleInput, &ir, 1, &read))
@@ -752,6 +829,7 @@ BOOL RadReadConsole(
                 break;
 
             case VK_UP:
+            case VK_F5:
                 if (ir.Event.KeyEvent.bKeyDown
                     && (g_history_it == g_history.end() || std::next(g_history_it) != g_history.end())
                     && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
@@ -761,11 +839,7 @@ BOOL RadReadConsole(
                     else
                         ++g_history_it;
                     if (g_history_it != g_history.end())
-                    {
-                        if (*lpNumberOfCharsRead > 0 && (undo.empty() || undo.back().type != Undo::REPLACE))
-                            undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
-                        ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, g_history_it->data(), DWORD(g_history_it->size()));
-                    }
+                        Recall(*g_history_it);
                 }
                 break;
 
@@ -775,31 +849,113 @@ BOOL RadReadConsole(
                     && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
                 {
                     --g_history_it;
-                    if (*lpNumberOfCharsRead > 0 && (undo.empty() || undo.back().type != Undo::REPLACE))
-                        undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
-                    ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, g_history_it->data(), DWORD(g_history_it->size()));
+                    Recall(*g_history_it);
+                }
+                break;
+
+            case VK_PRIOR:  // Page Up: the oldest command
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty())
+                {
+                    g_history_it = std::prev(g_history.end());
+                    Recall(*g_history_it);
+                }
+                break;
+
+            case VK_NEXT:   // Page Down: the newest command
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty())
+                {
+                    g_history_it = g_history.begin();
+                    Recall(*g_history_it);
                 }
                 break;
 
             case VK_HOME:
                 if (ir.Event.KeyEvent.bKeyDown && offset > 0)
                 {
-                    ScreenMoveCursor(hOutput, lpCharBuffer, &offset, 0);
-                }
-                else if (ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) && offset > 0)
-                {
-                    ScreenEraseBack(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, offset);
+                    if (ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))
+                    {
+                        // Ctrl+Home: delete to the start of the line
+                        undo.push_back({ Undo::ERASE_BACKWARD, offset, std::tstring(lpCharBuffer, offset) });
+                        ScreenEraseBack(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, offset);
+                    }
+                    else
+                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, 0);
                 }
                 break;
 
             case VK_END:
                 if (ir.Event.KeyEvent.bKeyDown && offset < *lpNumberOfCharsRead)
                 {
-                    ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
+                    if (ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))
+                    {
+                        // Ctrl+End: delete to the end of the line
+                        undo.push_back({ Undo::ERASE_FORWARD, offset, std::tstring(lpCharBuffer + offset, *lpNumberOfCharsRead - offset) });
+                        ScreenEraseForward(hOutput, lpCharBuffer, lpNumberOfCharsRead, offset, *lpNumberOfCharsRead - offset);
+                    }
+                    else
+                        ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
                 }
-                else if (ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) && offset > 0)
+                break;
+
+            case VK_F1:     // Copy one character from the last command
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty() && offset < g_history.front().size() && offset < maxchars)
+                    CopyFromLast(offset + 1);
+                break;
+
+            case VK_F2:     // Copy the last command up to the next character typed
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty() && offset < g_history.front().size())
                 {
-                    ScreenEraseForward(hOutput, lpCharBuffer, lpNumberOfCharsRead, offset, *lpNumberOfCharsRead - offset);
+                    const TCHAR ch = ReadKeyChar(hConsoleInput);
+                    const size_t found = ch != TEXT('\0') ? g_history.front().find(ch, offset + 1) : std::tstring::npos;
+                    if (found != std::tstring::npos)
+                        CopyFromLast(DWORD(found));
+                }
+                break;
+
+            case VK_F3:     // Copy the rest of the last command
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty() && offset < g_history.front().size())
+                    CopyFromLast(DWORD(g_history.front().size()));
+                break;
+
+            case VK_F4:     // Delete up to the next character typed
+                if (ir.Event.KeyEvent.bKeyDown && offset < *lpNumberOfCharsRead)
+                {
+                    const TCHAR ch = ReadKeyChar(hConsoleInput);
+                    const DWORD found = ch != TEXT('\0') ? StrFind(lpCharBuffer, lpNumberOfCharsRead, offset + 1, ch) : offset;
+                    if (found > offset && found < *lpNumberOfCharsRead)
+                    {
+                        undo.push_back({ Undo::ERASE_FORWARD, offset, std::tstring(lpCharBuffer + offset, found - offset) });
+                        ScreenEraseForward(hOutput, lpCharBuffer, lpNumberOfCharsRead, offset, found - offset);
+                    }
+                }
+                break;
+
+            case VK_F6:     // Ctrl+Z, end of file
+                if (ir.Event.KeyEvent.bKeyDown && *lpNumberOfCharsRead < maxchars)
+                {
+                    const TCHAR buffer[] = { TEXT('\x1A'), TEXT('\0') };
+                    undo.push_back({ Undo::INSERT, offset, buffer });
+                    ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, buffer);
+                }
+                break;
+
+            case VK_F8:     // The next older command that starts with the text before the cursor
+                if (ir.Event.KeyEvent.bKeyDown && !g_history.empty())
+                {
+                    const DWORD prefix = offset;
+                    auto start = g_history_it == g_history.end() ? g_history.begin() : std::next(g_history_it);
+                    auto found = std::find_if(start, g_history.end(), [&](const std::tstring& s) { return StartsWithI(s, lpCharBuffer, prefix); });
+                    if (found == g_history.end())   // Wrap around
+                    {
+                        found = std::find_if(g_history.begin(), start, [&](const std::tstring& s) { return StartsWithI(s, lpCharBuffer, prefix); });
+                        if (found == start)
+                            found = g_history.end();    // No match
+                    }
+                    if (found != g_history.end())
+                    {
+                        g_history_it = found;
+                        SetLine(*found, prefix);
+                    }
                 }
                 break;
 
@@ -859,7 +1015,13 @@ BOOL RadReadConsole(
                 break;
 
             case VK_F7:
-                if (ir.Event.KeyEvent.bKeyDown && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
+                if (ir.Event.KeyEvent.bKeyDown && (ir.Event.KeyEvent.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0)
+                {
+                    // Alt+F7: clear the history
+                    g_history.clear();
+                    g_history_it = g_history.end();
+                }
+                else if (ir.Event.KeyEvent.bKeyDown && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
                 {
                     TCHAR command[1024] = TEXT("");
 
@@ -909,10 +1071,7 @@ BOOL RadReadConsole(
                         buffer[chars] = TEXT('\0');
 
                         if (chars > 0)
-                        {
-                            undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
-                            ScreenReplace(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, buffer, chars);
-                        }
+                            SetLine(std::tstring(buffer, chars), chars);
                     }
                 }
                 break;
@@ -924,7 +1083,7 @@ BOOL RadReadConsole(
                         ScreenMoveCursor(hOutput, lpCharBuffer, &offset, *lpNumberOfCharsRead);
 
                     if (*lpNumberOfCharsRead > 0)
-                        g_history.push_front(std::tstring(lpCharBuffer, *lpNumberOfCharsRead));
+                        AddHistory(std::tstring(lpCharBuffer, *lpNumberOfCharsRead));
 
                     ExpandAlias(lpNumberOfCharsRead, lpCharBuffer, nNumberOfCharsToRead);
 
@@ -957,40 +1116,35 @@ BOOL RadReadConsole(
                         if (retry <= 0)
                             break;
 
+                        // Copied out: the clipboard's own memory must not be changed
+                        std::wstring clip;
                         const HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-                        wchar_t* pClipEdit = hData ? (wchar_t*) GlobalLock(hData) : nullptr;
-                        if (pClipEdit)
+                        const wchar_t* pClipData = hData ? (const wchar_t*) GlobalLock(hData) : nullptr;
+                        if (pClipData)
                         {
-                            wchar_t* pClipLastNewLine = nullptr;
-                            const wchar_t* pClip = pClipEdit;
-                            while (*pClipEdit != L'\0')
-                            {
-                                // TODO Maybe hold on to extra lines for next call to RadReadConsole
-                                switch (*pClipEdit)
-                                {
-                                case L'\r':
-                                case L'\n':
-                                    if (pClipLastNewLine == nullptr)
-                                        pClipLastNewLine = pClipEdit;
-                                    *pClipEdit = L'_';
-                                    break;
-
-                                default:
-                                    pClipLastNewLine = nullptr;
-                                    break;
-                                }
-                                ++pClipEdit;
-                            }
-                            if (pClipLastNewLine != nullptr)
-                                *pClipLastNewLine = L'\0';
-
-                            // TODO if (mode_input & ENABLE_INSERT_MODE)
-                            undo.push_back({ Undo::INSERT, offset, pClip });
-                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, pClip);
+                            clip = pClipData;
                             GlobalUnlock(hData);
                         }
-
                         CloseClipboard();
+
+                        // TODO Maybe hold on to extra lines for next call to RadReadConsole
+                        // Trailing newlines are dropped, the others become underscores
+                        while (!clip.empty() && (clip.back() == L'\r' || clip.back() == L'\n'))
+                            clip.pop_back();
+                        std::replace(clip.begin(), clip.end(), L'\r', L'_');
+                        std::replace(clip.begin(), clip.end(), L'\n', L'_');
+
+                        // Only as much as fits in the buffer
+                        const DWORD room = maxchars > *lpNumberOfCharsRead ? maxchars - *lpNumberOfCharsRead : 0;
+                        if (clip.size() > room)
+                            clip.resize(room);
+
+                        if (!clip.empty())
+                        {
+                            // TODO if (mode_input & ENABLE_INSERT_MODE)
+                            undo.push_back({ Undo::INSERT, offset, clip });
+                            ScreenInsert(hOutput, lpCharBuffer, lpNumberOfCharsRead, &offset, clip.c_str());
+                        }
                     }
                     else if (ir.Event.KeyEvent.wVirtualKeyCode == TEXT('Z') && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0))
                     {
@@ -1030,6 +1184,8 @@ BOOL RadReadConsole(
                     {
                         if (mode_input & ENABLE_INSERT_MODE)
                         {
+                            if (*lpNumberOfCharsRead >= maxchars)
+                                break;  // The buffer is full
                             TCHAR buffer[] = TEXT("_");
                             buffer[0] = ir.Event.KeyEvent.uChar.tChar;
                             undo.push_back({ Undo::INSERT, offset, buffer });
@@ -1037,7 +1193,9 @@ BOOL RadReadConsole(
                         }
                         else
                         {
-                            // TODO undo.push_back({ Undo::OVERWRITE, offset, buffer });
+                            if (offset >= maxchars)
+                                break;  // The buffer is full
+                            undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
                             StrOverwrite(lpCharBuffer, lpNumberOfCharsRead, offset++, ir.Event.KeyEvent.uChar.tChar);
                             RadWriteConsole(hOutput, &ir.Event.KeyEvent.uChar.tChar, 1, nullptr, nullptr);
                             if (IsDoubleWidth(ir.Event.KeyEvent.uChar.tChar))
