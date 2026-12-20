@@ -35,6 +35,11 @@ Keys
 
 F1 to F6, F8, F9 and Alt+F7 work as they do in the console's own editor.
 
+The readline (bash) keys for the same things work too: Ctrl+A and Ctrl+E (Home, End), Ctrl+B and Ctrl+F (Left, Right),
+Alt+B and Alt+F (a word left or right), Ctrl+P and Ctrl+N (Up, Down), Ctrl+H (Backspace), Ctrl+D (Delete),
+Ctrl+W and Alt+Backspace (delete the word before), Alt+D (delete the word after), Ctrl+U and Ctrl+K (delete to the start or end).
+A key in `dwCtrlWakeupMask` ends the read instead, as cmd uses Ctrl+D and Ctrl+F for completion with `cmd /F:ON`.
+
 The line stops growing when it fills the buffer (less the two characters for the `\r\n` added on Enter).
 
 While reading, processed input (`ENABLE_PROCESSED_INPUT`) is turned off so that Ctrl+C comes as a key. It ends the read

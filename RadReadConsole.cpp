@@ -215,7 +215,52 @@ TCHAR ReadKeyChar(HANDLE hConsoleInput)
     return TEXT('\0');
 }
 
+// The readline (bash) names for keys the editor already has: Ctrl+U for Ctrl+Home, Alt+B for Ctrl+Left...
+// The key is changed into the one it stands for. Not a key in wakeupMask, which ends the read
+// (eg Ctrl+D and Ctrl+F when cmd uses them for completion), or Ctrl+Alt (AltGr types characters).
+void MapReadlineKey(KEY_EVENT_RECORD& key, const DWORD wakeupMask)
+{
+    const bool ctrl = (key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+    const bool alt = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+    if (ctrl == alt)
+        return;
+    const TCHAR ch = key.uChar.tChar;
+    if (ch > 0 && ch < 32 && (wakeupMask & (1u << ch)) != 0)
+        return;
+
+    static const struct { bool alt; WORD from; WORD to; bool ctrl; } keys[] = {
+        { false, 'U', VK_HOME, true },      // Delete to the start of the line
+        { false, 'K', VK_END, true },       // Delete to the end of the line
+        { false, 'W', VK_BACK, true },      // Delete the word before the cursor
+        { false, 'A', VK_HOME, false },     // The start of the line
+        { false, 'E', VK_END, false },      // The end of the line (RadLine puts Ctrl+E in the wake-up mask, to expand variables)
+        { false, 'B', VK_LEFT, false },     // Back a character
+        { false, 'F', VK_RIGHT, false },    // Forward a character
+        { false, 'P', VK_UP, false },       // The previous command
+        { false, 'N', VK_DOWN, false },     // The next command
+        { false, 'H', VK_BACK, false },     // Backspace
+        { false, 'D', VK_DELETE, false },   // Delete the character at the cursor
+        { true, VK_BACK, VK_BACK, true },   // Delete the word before the cursor
+        { true, 'D', VK_DELETE, true },     // Delete the word after the cursor
+        { true, 'B', VK_LEFT, true },       // Back a word
+        { true, 'F', VK_RIGHT, true },      // Forward a word
+    };
+    for (const auto& k : keys)
+    {
+        if (k.alt == alt && k.from == key.wVirtualKeyCode)
+        {
+            key.wVirtualKeyCode = k.to;
+            key.uChar.tChar = TEXT('\0');
+            key.dwControlKeyState &= ~(LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
+            if (k.ctrl)
+                key.dwControlKeyState |= LEFT_CTRL_PRESSED;
+            return;
+        }
+    }
+}
+
 inline bool StartsWithI(const std::tstring& s, LPCTSTR prefix, DWORD length)
+
 {
     return s.size() >= length && _tcsnicmp(s.c_str(), prefix, length) == 0;
 }
@@ -1328,6 +1373,7 @@ BOOL RadReadConsole(
         {
         case KEY_EVENT:
         {
+            MapReadlineKey(ir.Event.KeyEvent, pInputControl != nullptr ? pInputControl->dwCtrlWakeupMask : 0);
             switch (ir.Event.KeyEvent.wVirtualKeyCode)
             {
             case VK_SHIFT:
