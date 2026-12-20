@@ -7,6 +7,7 @@
 
 #include <string>
 #include <deque>
+#include <mutex>
 #include <vector>
 #include <memory>
 #include <algorithm>
@@ -125,6 +126,61 @@ namespace
         return TRUE;
     }
 
+    // Escapes text to go inside "quotes" in a command line, by the rules of CommandLineToArgvW and the C runtime:
+    // a " becomes \", and backslashes before a " or at the end (before the closing quote) are doubled.
+    std::tstring EscapeForQuotes(const std::tstring& text)
+    {
+        std::tstring escaped;
+        size_t backslashes = 0;
+        for (const TCHAR c : text)
+        {
+            if (c == TEXT('\\'))
+                ++backslashes;
+            else
+            {
+                if (c == TEXT('"'))
+                    escaped.append(backslashes + 1, TEXT('\\'));
+                backslashes = 0;
+            }
+            escaped += c;
+        }
+        escaped.append(backslashes, TEXT('\\'));
+        return escaped;
+    }
+
+    // Sets an environment variable until the end of the scope, then puts back what was there.
+    class SetEnvironmentVariableScoped
+    {
+    public:
+        SetEnvironmentVariableScoped(LPCTSTR name, LPCTSTR value)
+            : m_name(name)
+        {
+            const DWORD len = GetEnvironmentVariable(name, nullptr, 0);
+            if (len > 0)
+            {
+                std::vector<TCHAR> old(len);
+                const DWORD got = GetEnvironmentVariable(name, old.data(), len);
+                if (got < len)
+                {
+                    m_old.assign(old.data(), got);
+                    m_had = true;
+                }
+            }
+            SetEnvironmentVariable(name, value);
+        }
+        ~SetEnvironmentVariableScoped()
+        {
+            SetEnvironmentVariable(m_name.c_str(), m_had ? m_old.c_str() : nullptr);
+        }
+        SetEnvironmentVariableScoped(const SetEnvironmentVariableScoped&) = delete;
+        SetEnvironmentVariableScoped& operator=(const SetEnvironmentVariableScoped&) = delete;
+
+    private:
+        std::tstring m_name;
+        std::tstring m_old;
+        bool m_had = false;
+    };
+
     BOOL WriteFileANSI(HANDLE hFile, _In_NLS_string_(cchWideChar)LPCWCH lpWideCharStr, int cchWideChar = -1)
     {
         CHAR szAnsiCharStr[1024];
@@ -170,6 +226,16 @@ namespace
     }
 
 std::deque<std::tstring> g_history;    // Newest first
+// Held while g_history changes, which only the console thread does, so it can read it without; another thread
+// (RadLine's history pipe) copies it under the lock with CopyHistory
+std::mutex g_historyMutex;
+
+// A copy of the history, newest first, for a thread other than the console's
+std::deque<std::tstring> CopyHistory()
+{
+    const std::lock_guard<std::mutex> lock(g_historyMutex);
+    return g_history;
+}
 
 // Lines to give the next reads, as if typed: the rest of a paste of several lines, or the commands after a doskey macro's $T
 struct PendingLine
@@ -186,6 +252,7 @@ void AddHistory(const std::tstring& line)
 {
     if (!g_history.empty() && g_history.front() == line)
         return;
+    const std::lock_guard<std::mutex> lock(g_historyMutex);
     g_history.push_front(line);
 }
 
@@ -1603,7 +1670,10 @@ BOOL RadReadConsole(
                 if (ir.Event.KeyEvent.bKeyDown && (ir.Event.KeyEvent.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0)
                 {
                     // Alt+F7: clear the history
-                    g_history.clear();
+                    {
+                        const std::lock_guard<std::mutex> lock(g_historyMutex);
+                        g_history.clear();
+                    }
                     g_history_it = g_history.end();
                 }
                 else if (ir.Event.KeyEvent.bKeyDown && ((ir.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) == 0))
@@ -1612,6 +1682,15 @@ BOOL RadReadConsole(
 
                     if (GetEnvironmentVariable(TEXT("RAD_HISTORY_PIPE"), command, ARRAYSIZE(command)))
                     {
+                        // The current line goes to the program in RAD_LINE as it is, and in place of %RAD_LINE% (or any other variable)
+                        // in its command, escaped to stay inside the quotes around it
+                        const std::tstring line(lpCharBuffer, *lpNumberOfCharsRead);
+                        SetEnvironmentVariableScoped rad_line(TEXT("RAD_LINE"), EscapeForQuotes(line).c_str());
+                        std::vector<TCHAR> expanded(ExpandEnvironmentStrings(command, nullptr, 0) + 1);
+                        if (ExpandEnvironmentStrings(command, expanded.data(), (DWORD) expanded.size()) == 0)
+                            expanded.assign(command, command + lstrlen(command) + 1);
+                        SetEnvironmentVariable(TEXT("RAD_LINE"), line.c_str());
+
                         const COORD pos = GetConsoleCursorPosition(hOutput);
                         const TCHAR text[] = TEXT("\r\n");
                         RadWriteConsole(hOutput, ARRAY_X(text) - 1, nullptr, nullptr);
@@ -1622,7 +1701,7 @@ BOOL RadReadConsole(
                         // The program gets the input mode as it was (Ctrl+C a signal), until the end of this block
                         SaveConsoleMode mode_while_picking(hConsoleInput);
                         SetConsoleMode(hConsoleInput, save_mode_input.mode());
-                        if (!CreateProcess(command, &pi, &hInputWritePipe, &hOutputReadPipe))
+                        if (!CreateProcess(expanded.data(), &pi, &hInputWritePipe, &hOutputReadPipe))
                         {
                             COORD resetpos = GetConsoleCursorPosition(hOutput);
                             --resetpos.Y;
@@ -1892,9 +1971,11 @@ void RadSetHighlight(_In_opt_ RadHighlightFunc highlight)
     g_highlight = highlight;
 }
 
+// From a copy: RadLine calls this on its pipe thread, and writing to a slow client mustn't hold up the console
 BOOL WriteHistory(_In_ HANDLE hOutput)
 {
-    for (auto it = g_history.rbegin(); it != g_history.rend(); ++it)
+    const std::deque<std::tstring> history = CopyHistory();
+    for (auto it = history.rbegin(); it != history.rend(); ++it)
     {
         const auto& s = *it;
         const DWORD cbBytesToWrite = DWORD(s.length() * sizeof(TCHAR));
@@ -1912,7 +1993,8 @@ BOOL WriteHistory(_In_ HANDLE hOutput)
 
 BOOL WriteHistoryANSI(_In_ HANDLE hOutput)
 {
-    for (auto it = g_history.rbegin(); it != g_history.rend(); ++it)
+    const std::deque<std::tstring> history = CopyHistory();
+    for (auto it = history.rbegin(); it != history.rend(); ++it)
     {
         const auto& s = *it;
         BOOL fSuccess = WriteFileANSI(hOutput, s.data(), static_cast<int>(s.length()));

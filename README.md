@@ -71,6 +71,17 @@ from its input will do, such as [fzf](https://github.com/junegunn/fzf):
 set RAD_HISTORY_PIPE=fzf --tac --height=~10 --exact --scheme=history
 ```
 
+The program gets the current line in the `RAD_LINE` environment variable, and environment variables in the command are expanded
+when F7 runs it, so `%RAD_LINE%` puts the current line in the command. For example, to start fzf searching for what has been typed:
+
+```
+set RAD_HISTORY_PIPE=fzf --tac --query="%RAD_LINE%"
+```
+
+At the prompt cmd leaves `%RAD_LINE%` as it is, as `RAD_LINE` isn't set then; in a batch file write `%%RAD_LINE%%`.
+In the command, the line is escaped to stay inside the quotes around it: a `"` becomes `\"`, and backslashes before a `"`
+or at the end are doubled, as programs that split their command line the usual way expect. `RAD_LINE` itself has the line as it is.
+
 `WriteHistory` writes the history to a file handle in the same order.
 
 Aliases
