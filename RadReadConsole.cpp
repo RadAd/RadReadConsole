@@ -1327,7 +1327,7 @@ BOOL RadReadConsole(
     highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset, true);
 
     //lpCharBuffer[*lpNumberOfCharsRead] = TEXT('\0');
-    LPCTSTR wordbreak = TEXT("/\\=[]{}()");
+    LPCTSTR wordbreak = TEXT("/\\=[]{}()|&<>");
 
     auto g_history_it = g_history.end();
 
