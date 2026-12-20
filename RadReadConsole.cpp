@@ -299,7 +299,7 @@ inline DWORD GetCharCells(LPCTSTR lpStr, const DWORD i, const DWORD end)
 }
 
 // The cells lpStr[begin, end) takes on screen.
-// (A wide character that would be split at the end of a row goes on the next row on screen, leaving a cell blank: that isn't allowed for.)
+// (Not the blank cell left by a wide character moved to the next row: see Advance for where the line is on screen.)
 inline DWORD GetPrintWidth(LPCTSTR lpStr, const DWORD begin, const DWORD end)
 {
     _ASSERTE(begin <= end);
@@ -469,28 +469,127 @@ inline DWORD StrFindNext(LPTSTR lpStr, LPDWORD lpLength, DWORD offset, LPCTSTR f
     return offset;
 }
 
-inline SHORT ScreenMoveCursor(HANDLE hOutput, LPCTSTR lpCharBuffer, LPDWORD poffset, const DWORD newoffset)
+// The layout of the line on screen. The console puts a wide character that would start in the last column
+// on the next row, leaving that cell blank, so positions are found by walking the line from its start.
+inline bool IsWideGlyph(LPCTSTR lpStr, const DWORD i, const DWORD end)
 {
-    const SHORT diff = newoffset < *poffset
-        ? -SHORT(GetPrintWidth(lpCharBuffer, newoffset, *poffset))
-        : SHORT(GetPrintWidth(lpCharBuffer, *poffset, newoffset));
-    const COORD pos = Move(hOutput, GetConsoleCursorPosition(hOutput), diff);
-    SetConsoleCursorPosition(hOutput, pos);
+    return !IsCaretChar(lpStr[i]) && GetCharCells(lpStr, i, end) == 2;   // ^A can be split over two rows
+}
+
+inline SHORT GetConsoleColumns(const HANDLE h)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi = {};
+    GetConsoleScreenBufferInfo(h, &bi);
+    return bi.dwSize.X > 0 ? bi.dwSize.X : 1;
+}
+
+// Where lpStr[begin, end) ends on screen when it starts at p
+inline COORD Advance(COORD p, const SHORT columns, LPCTSTR lpStr, const DWORD begin, const DWORD end)
+{
+    for (DWORD i = begin; i < end; ++i)
+    {
+        const SHORT w = SHORT(GetCharCells(lpStr, i, end));
+        if (w == 0)
+            continue;
+        if (p.X == columns - 1 && IsWideGlyph(lpStr, i, end))
+        {
+            p.X = 0;    // The last cell is left blank
+            ++p.Y;
+        }
+        p.X += w;
+        while (p.X >= columns)
+        {
+            p.X -= columns;
+            ++p.Y;
+        }
+    }
+    return p;
+}
+
+// The cells from start to p, along the rows
+inline int CellsBetween(const COORD start, const COORD p, const SHORT columns)
+{
+    return (p.Y - start.Y) * columns + (p.X - start.X);
+}
+
+// Where the line being edited starts on screen. Kept rather than worked out from the cursor, as a line with a blank cell
+// and one starting a cell later can leave the cursor in the same place. Moved up when the console scrolls.
+COORD g_lineStart = {};
+
+// Where the line starts on screen, worked out from the cursor being at offset in it: when the read starts,
+// or after something else has written to the screen. Allows for the fewest blank cells that fit.
+inline COORD FindLineStart(HANDLE hOutput, LPCTSTR lpCharBuffer, const DWORD offset)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi = {};
+    GetConsoleScreenBufferInfo(hOutput, &bi);
+    const COORD cursor = bi.dwCursorPosition;
+    const SHORT columns = bi.dwSize.X > 0 ? bi.dwSize.X : 1;
+    const int cells = int(GetPrintWidth(lpCharBuffer, 0, offset));
+    int wide = 0;
+    for (DWORD i = 0; i < offset; ++i)
+        if (IsWideGlyph(lpCharBuffer, i, offset))
+            ++wide;
+
+    auto back = [&](int n)
+    {
+        const int linear = cursor.Y * columns + cursor.X - n;
+        return COORD{ SHORT(linear % columns), SHORT(linear / columns) };
+    };
+    // Each wide character moved to the next row adds a blank cell: the fewest that put the cursor where it is
+    for (int extra = 0; extra <= wide; ++extra)
+    {
+        const COORD start = back(cells + extra);
+        const COORD end = Advance(start, columns, lpCharBuffer, 0, offset);
+        if (end.X == cursor.X && end.Y == cursor.Y)
+            return start;
+    }
+    return back(cells);
+}
+
+// The cells the line takes on screen, blank cells included
+inline int LineCells(HANDLE hOutput, LPCTSTR lpCharBuffer, const DWORD length)
+{
+    const SHORT columns = GetConsoleColumns(hOutput);
+    return CellsBetween(g_lineStart, Advance(g_lineStart, columns, lpCharBuffer, 0, length), columns);
+}
+
+inline void ScreenMoveCursor(HANDLE hOutput, LPCTSTR lpCharBuffer, LPDWORD poffset, const DWORD newoffset)
+{
+    if (newoffset != *poffset)
+    {
+        SetConsoleCursorPosition(hOutput, Advance(g_lineStart, GetConsoleColumns(hOutput), lpCharBuffer, 0, newoffset));
+    }
     *poffset = newoffset;
-    return diff;
+}
+
+// Write the line from offset (where the cursor is) to its end, blank the cells it used to take past that
+// (oldCells, from LineCells before the change) and put the cursor back at offset.
+// Writing it with the cursor lets the console wrap it, and scroll if it goes past the bottom.
+inline void ScreenRedrawFrom(HANDLE hOutput, LPCTSTR lpCharBuffer, const DWORD length, const DWORD offset, const int oldCells)
+{
+    RadWriteConsole(hOutput, lpCharBuffer + offset, length - offset, nullptr, nullptr);
+    const SHORT columns = GetConsoleColumns(hOutput);
+    const COORD end = GetConsoleCursorPosition(hOutput);
+    // If the line went past the bottom of the buffer the console scrolled it up
+    const COORD expected = Advance(g_lineStart, columns, lpCharBuffer, 0, length);
+    g_lineStart.Y = SHORT(g_lineStart.Y + end.Y - expected.Y);
+    const int cells = CellsBetween(g_lineStart, end, columns);
+    if (oldCells > cells)
+    {
+        DWORD written = 0;
+        FillConsoleOutputCharacter(hOutput, TEXT(' '), DWORD(oldCells - cells), end, &written);
+    }
+    SetConsoleCursorPosition(hOutput, Advance(g_lineStart, columns, lpCharBuffer, 0, offset));
 }
 
 inline void ScreenEraseBack(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOfCharsRead, LPDWORD poffset, const DWORD length)
 {
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
     _ASSERTE(length <= *poffset);
-    const DWORD newoffset = *poffset - length;
-    const SHORT diff = ScreenMoveCursor(hOutput, lpCharBuffer, poffset, newoffset);
-    StrErase(lpCharBuffer, lpNumberOfCharsRead, newoffset, length);
-    const COORD pos = GetConsoleCursorPosition(hOutput);
-    DWORD written = 0;
-    RadWriteConsoleOutputCharacter(hOutput, lpCharBuffer + newoffset, *lpNumberOfCharsRead - newoffset, pos, &written);
-    FillConsoleOutputCharacter(hOutput, TEXT(' '), -diff, Move(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, newoffset, *lpNumberOfCharsRead))), &written);
+    const int oldCells = LineCells(hOutput, lpCharBuffer, *lpNumberOfCharsRead);
+    ScreenMoveCursor(hOutput, lpCharBuffer, poffset, *poffset - length);
+    StrErase(lpCharBuffer, lpNumberOfCharsRead, *poffset, length);
+    ScreenRedrawFrom(hOutput, lpCharBuffer, *lpNumberOfCharsRead, *poffset, oldCells);
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
@@ -498,43 +597,32 @@ inline void ScreenEraseForward(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNu
 {
     _ASSERTE(offset <= *lpNumberOfCharsRead);
     _ASSERTE(length <= (*lpNumberOfCharsRead  - offset));
-    const DWORD newoffset = offset + length;
-    const DWORD width = GetPrintWidth(lpCharBuffer, offset, newoffset);
+    const int oldCells = LineCells(hOutput, lpCharBuffer, *lpNumberOfCharsRead);
     StrErase(lpCharBuffer, lpNumberOfCharsRead, offset, length);
-    const COORD pos = GetConsoleCursorPosition(hOutput);
-    DWORD written = 0;
-    RadWriteConsoleOutputCharacter(hOutput, lpCharBuffer + offset, *lpNumberOfCharsRead - offset, pos, &written);
-    FillConsoleOutputCharacter(hOutput, TEXT(' '), width, Move(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, offset, *lpNumberOfCharsRead))), &written);
+    ScreenRedrawFrom(hOutput, lpCharBuffer, *lpNumberOfCharsRead, offset, oldCells);
     _ASSERTE(offset <= *lpNumberOfCharsRead);
 }
 
+// Replace the whole line, leaving the cursor at its end
 inline void ScreenReplace(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOfCharsRead, LPDWORD poffset, LPCTSTR lpText, const DWORD length)
 {
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
-    const SHORT diff = SHORT(GetPrintWidth(lpCharBuffer, 0, *lpNumberOfCharsRead)) - SHORT(GetPrintWidth(lpText, 0, length));
+    const int oldCells = LineCells(hOutput, lpCharBuffer, *lpNumberOfCharsRead);
     ScreenMoveCursor(hOutput, lpCharBuffer, poffset, 0);
     StrCopy(lpCharBuffer, lpNumberOfCharsRead, lpText, length);
-    RadWriteConsole(hOutput, lpCharBuffer, *lpNumberOfCharsRead, nullptr, nullptr);
-    if (diff > 0)
-    {
-        DWORD written = 0;
-        FillConsoleOutputCharacter(hOutput, TEXT(' '), diff, GetConsoleCursorPosition(hOutput), &written);
-    }
-    *poffset = *lpNumberOfCharsRead;
+    ScreenRedrawFrom(hOutput, lpCharBuffer, *lpNumberOfCharsRead, 0, oldCells);
+    ScreenMoveCursor(hOutput, lpCharBuffer, poffset, *lpNumberOfCharsRead);
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
+// Insert at the cursor, leaving the cursor after it
 inline void ScreenInsert(HANDLE hOutput, LPTSTR lpCharBuffer, LPDWORD lpNumberOfCharsRead, LPDWORD poffset, LPCTSTR lpText)
 {
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
+    const int oldCells = LineCells(hOutput, lpCharBuffer, *lpNumberOfCharsRead);
     const DWORD length = StrInsert(lpCharBuffer, lpNumberOfCharsRead, *poffset, lpText);
-    RadWriteConsole(hOutput, lpText, length, nullptr, nullptr);
-    *poffset += length;
-
-    COORD pos = GetConsoleCursorPosition(hOutput);
-    RadWriteConsole(hOutput, BUFFER_X(lpCharBuffer, lpNumberOfCharsRead, *poffset), nullptr, nullptr);
-    pos.Y -= CalcScroll(hOutput, pos, SHORT(GetPrintWidth(lpCharBuffer, *poffset, *lpNumberOfCharsRead)));
-    SetConsoleCursorPosition(hOutput, pos);
+    ScreenRedrawFrom(hOutput, lpCharBuffer, *lpNumberOfCharsRead, *poffset, oldCells);
+    ScreenMoveCursor(hOutput, lpCharBuffer, poffset, *poffset + length);
     _ASSERTE(*poffset <= *lpNumberOfCharsRead);
 }
 
@@ -829,15 +917,24 @@ public:
         std::vector<WORD> attributes(length, m_defaultAttribute);
         g_highlight(lpCharBuffer, length, attributes.data(), m_defaultAttribute);
 
-        // One attribute per cell: a control character (^A) or a wide character takes two cells, the second half of a surrogate pair none
+        // One attribute per cell: a control character (^A) or a wide character takes two cells, the second half of a surrogate pair none,
+        // and a wide character moved to the next row leaves a blank cell
+        const COORD start = g_lineStart;
+        const SHORT columns = GetConsoleColumns(m_hOutput);
         std::vector<WORD> cells;
         cells.reserve(length);
+        COORD p = start;
         for (DWORD i = 0; i < length; ++i)
         {
-            cells.insert(cells.end(), GetCharCells(lpCharBuffer, i, length), attributes[i]);
+            const COORD next = Advance(p, columns, lpCharBuffer, i, i + 1 < length && IsSurrogatePair(lpCharBuffer, i, length) ? i + 2 : i + 1);
+            const int w = int(GetCharCells(lpCharBuffer, i, length));
+            const int blank = CellsBetween(p, next, columns) - w;
+            if (blank > 0)
+                cells.insert(cells.end(), size_t(blank), m_defaultAttribute);
+            cells.insert(cells.end(), size_t(w), attributes[i]);
+            if (w > 0)
+                p = next;
         }
-
-        const COORD start = Move(m_hOutput, GetConsoleCursorPosition(m_hOutput), -SHORT(GetPrintWidth(lpCharBuffer, 0, offset)));
         DWORD written = 0;
         if (!cells.empty())
             WriteConsoleOutputAttribute(m_hOutput, cells.data(), DWORD(cells.size()), start, &written);
@@ -902,7 +999,7 @@ BOOL RadWriteConsoleOutputCharacter(
         if (IsCaretChar(lpCharacter[end]))
         {
             if (!WriteConsoleOutputCharacter(hConsoleOutput, lpCharacter + begin, end - begin, dwWriteCoord, &NumberOfCharsWritten)) return FALSE;
-            dwWriteCoord = Move(hConsoleOutput, dwWriteCoord, SHORT(GetPrintWidth(lpCharacter, begin, end)));  // Cells, not characters written
+            dwWriteCoord = Advance(dwWriteCoord, GetConsoleColumns(hConsoleOutput), lpCharacter, begin, end);   // Where the console put the end, not characters written
             *lpNumberOfCharsWritten += NumberOfCharsWritten;
             const TCHAR chevron[] = { TEXT('^'), TCHAR(TEXT('A') + lpCharacter[end] - 1) };
             if (!WriteConsoleOutputCharacter(hConsoleOutput, ARRAY_X(chevron), dwWriteCoord, &NumberOfCharsWritten)) return FALSE;
@@ -1111,6 +1208,8 @@ BOOL RadReadConsole(
         // TODO pInputControl->dwControlKeyState
     }
 
+    g_lineStart = FindLineStart(hOutput, lpCharBuffer, offset);
+
     // The line can start with text (ie after completion), colour it before any key
     Highlighter highlighter(hOutput);
     highlighter.Update(lpCharBuffer, *lpNumberOfCharsRead, offset, true);
@@ -1148,8 +1247,8 @@ BOOL RadReadConsole(
     };
 
     // The rows the line is on: F7 and F9 put their box above or below them
-    auto LineTop = [&]() { return Move(hOutput, GetConsoleCursorPosition(hOutput), -SHORT(GetPrintWidth(lpCharBuffer, 0, offset))).Y; };
-    auto LineBottom = [&]() { return Move(hOutput, GetConsoleCursorPosition(hOutput), SHORT(GetPrintWidth(lpCharBuffer, offset, *lpNumberOfCharsRead))).Y; };
+    auto LineTop = [&]() { return g_lineStart.Y; };
+    auto LineBottom = [&]() { return Advance(g_lineStart, GetConsoleColumns(hOutput), lpCharBuffer, 0, *lpNumberOfCharsRead).Y; };
 
     // Put the history line picked from F7 or F9 (its index, or -1 for none) in place of the line
     auto RecallPicked = [&](const int picked)
@@ -1483,6 +1582,7 @@ BOOL RadReadConsole(
                             --resetpos.Y;
                             resetpos.X = pos.X;
                             SetConsoleCursorPosition(hOutput, resetpos);
+                            g_lineStart = FindLineStart(hOutput, lpCharBuffer, offset);   // The program may have scrolled the screen
                             break;
                         }
 
@@ -1500,6 +1600,7 @@ BOOL RadReadConsole(
                             --resetpos.Y;
                             resetpos.X = pos.X;
                             SetConsoleCursorPosition(hOutput, resetpos);
+                            g_lineStart = FindLineStart(hOutput, lpCharBuffer, offset);   // The program may have scrolled the screen
                         }
 
                         TCHAR buffer[1024];
@@ -1703,9 +1804,9 @@ BOOL RadReadConsole(
                             const DWORD oldWidth = GetPrintWidth(lpCharBuffer, offset, next);
                             const DWORD newWidth = GetPrintWidth(typed, 0, length);
                             undo.push_back({ Undo::REPLACE, offset, std::tstring(lpCharBuffer, *lpNumberOfCharsRead) });
-                            if (oldWidth == newWidth)
+                            if (oldWidth == 1 && newWidth == 1)
                             {
-                                // Just write over it
+                                // Just write over it (a wide character could move to the next row)
                                 StrErase(lpCharBuffer, lpNumberOfCharsRead, offset, next - offset);
                                 StrInsert(lpCharBuffer, lpNumberOfCharsRead, offset, typed);
                                 RadWriteConsole(hOutput, typed, length, nullptr, nullptr);

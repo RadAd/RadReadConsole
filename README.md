@@ -43,7 +43,7 @@ so cmd still asks "Terminate batch job (Y/N)?" at a `set /p` in a batch file.
 
 Wide characters (Chinese, Japanese, Korean, most emoji) take two cells, and a character made of a surrogate pair
 is moved over, deleted and undone as one. A wide character that doesn't fit at the end of a row is put on the next row
-by the console, leaving a blank cell: that isn't allowed for, so the cursor is a cell out after it.
+by the console, leaving a blank cell, and the editor allows for that.
 
 History
 -------
